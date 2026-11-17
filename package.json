@@ -1,6 +1,6 @@
 {
   "name": "levik-vpn-linux",
-  "version": "1.0.0",
+  "version": "1.0.200",
   "private": true,
   "description": "Official Levik VPN desktop client for Linux",
   "main": "dist/main/main.js",
@@ -77,7 +77,7 @@
     "publish": [
       {
         "provider": "generic",
-        "url": "https://github.com/leviknet/levik-vpn-linux/releases/latest/download"
+        "url": "https://leviknet.org/downloads/linux/stable"
       }
     ],
     "linux": {
