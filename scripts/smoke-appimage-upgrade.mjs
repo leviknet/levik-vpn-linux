@@ -101,13 +101,29 @@ async function findProfile() {
   return null;
 }
 
-async function stopFixtureApps() {
+async function fixtureProcesses() {
   const marker = `LEVIK_UPGRADE_SMOKE_ID=${applicationRun}`;
+  const processes = [];
   for (const pid of await readdir("/proc")) {
     if (!/^\d+$/.test(pid)) continue;
     const variables = await readFile(`/proc/${pid}/environ`, "utf8").catch(() => "");
-    if (!variables.split("\0").includes(marker)) continue;
-    try { process.kill(Number(pid), "SIGTERM"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+    if (variables.split("\0").includes(marker)) processes.push(Number(pid));
+  }
+  return processes;
+}
+
+async function stopFixtureApps() {
+  for (const pid of await fixtureProcesses()) {
+    try { process.kill(pid, "SIGTERM"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+  }
+}
+
+async function unusedDebugPort(previous) {
+  for (;;) {
+    const probe = createServer();
+    const port = await listen(probe);
+    await new Promise((ready) => probe.close(ready));
+    if (port !== previous) return port;
   }
 }
 
@@ -161,9 +177,7 @@ const feed = createServer((request, response) => {
 const feedPort = await listen(feed);
 env.LEVIK_UPDATE_URL = `http://127.0.0.1:${feedPort}`;
 delete env.LEVIK_API_ORIGIN;
-const portProbe = createServer();
-const port = await listen(portProbe);
-await new Promise((ready) => portProbe.close(ready));
+const port = await unusedDebugPort();
 
 let page;
 try {
@@ -171,11 +185,14 @@ try {
   const snapshot = (property) => page.evaluate(`window.levik.snapshot().then(snapshot => snapshot.${property})`);
   await eventually("initializing the published build", async () => await snapshot("busy") === false);
   assert.equal(await snapshot("appVersion"), baselineVersion);
-  await page.evaluate('window.levik.updateSettings({ theme: "dark" })');
+  await page.evaluate('window.levik.updateSettings({ theme: "dark", launchAtLogin: true })');
   const profile = await eventually("finding the encrypted identity", findProfile);
   const identityPath = join(profile, "secure-v1", "device_identity.json");
   const originalIdentity = await readFile(identityPath);
   assert.equal(await snapshot("settings.theme"), "dark");
+  const autostartEntry = join(config, "autostart", "levik-vpn.desktop");
+  await eventually("writing the original autostart entry", async () =>
+    (await readFile(autostartEntry, "utf8")).includes(`Exec="${initial}"`));
   console.log(`Initialized the published AppImage ${baselineVersion} with isolated encrypted settings`);
 
   await page.evaluate("window.levik.checkForUpdates()");
@@ -194,15 +211,18 @@ try {
     const log = await readFile(join(profile, "logs", "levik-vpn.log"), "utf8");
     return log.includes(`Levik VPN ${version} started on Linux`);
   });
+  await eventually("moving the autostart entry to the updated executable", async () =>
+    (await readFile(autostartEntry, "utf8")).includes(`Exec="${installed}"`));
 
   await stopFixtureApps();
   // The updater reopens the image with no inspector flag. Reopen the same
   // installed file explicitly to verify Secret Service can decrypt its data.
-  await delay(1_000);
-  page = await launch(installed, port);
+  await eventually("waiting for the fixture processes to exit", async () => (await fixtureProcesses()).length === 0);
+  page = await launch(installed, await unusedDebugPort(port));
   await eventually("reopening the installed build", async () => await snapshot("busy") === false);
   assert.equal(await snapshot("appVersion"), version);
   assert.equal(await snapshot("settings.theme"), "dark");
+  assert.equal(await snapshot("settings.launchAtLogin"), true);
   assert.deepEqual(await readFile(identityPath), originalIdentity);
   console.log(`AppImage OTA ${baselineVersion} → ${version}: download, replacement, relaunch and encrypted profile verified`);
 } finally {
