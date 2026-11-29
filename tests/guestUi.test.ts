@@ -37,4 +37,13 @@ describe("guest setup and offline instructions", () => {
     expect(root.querySelector("#guest-retry")).not.toBeNull();
     expect(root.textContent).toContain("Системные настройки → Сеть → Wi-Fi");
   });
+  it("keeps the guest invitation and manual proxy limits visible in English", () => {
+    const { root } = setup();
+    renderGuestScreen(root, { guest: null, busy: false, statusDetail: null }, "linux", (operation) => operation(), vi.fn(), "en");
+    expect(root.querySelector("h1")?.textContent).toBe("Use a phone for internet access");
+    expect(root.querySelector('label[for="guest-invite"]')?.textContent).toBe("Guest invitation");
+    expect(root.querySelector(".guest-hint")?.textContent).toContain("Anyone with this invitation gets temporary access");
+    expect(root.textContent).toContain("It does not automatically protect the whole computer.");
+    expect(root.textContent).toContain("Restore your previous proxy settings");
+  });
 });

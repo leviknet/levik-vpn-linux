@@ -18,6 +18,7 @@ const snapshot: AppSnapshot = {
 let emit: (value: AppSnapshot) => void = () => {};
 const noop = vi.fn(async () => {});
 const bridge: LevikDesktopApi = {
+  locale: "en",
   connectGuest: vi.fn(async () => {}), disconnectGuest: vi.fn(async () => {}), importGuestInvite: vi.fn(async () => {}),
   snapshot: async () => structuredClone(snapshot), onSnapshot: (listener) => { emit = listener; return () => {}; },
   login: async () => ({ verificationUri: "https://leviknet.com", verificationCode: null, expiresAt: "", matchNumber: 37, telegramUri: null, approvalRequested: true }),
@@ -47,7 +48,17 @@ afterAll(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 describe("Rendered desktop integration", () => {
   it("preserves server/favorite focus and binds each action only once after snapshots", async () => {
     await import("../src/renderer/app.js"); await Promise.resolve();
+    expect(document.documentElement.lang).toBe("en");
+    expect(document.querySelector("h1")?.textContent).toBe("Home");
+    expect(document.querySelector(".connection-title")?.textContent).toBe("Disconnected");
+    expect(document.querySelector(".nav")?.getAttribute("aria-label")).toBe("Main navigation");
+    expect(button("#power-button").getAttribute("aria-label")).toBe("Connect VPN");
+    emit({ ...snapshot, status: "connected" });
+    expect(document.querySelector(".connection-title")?.textContent).toBe("VPN is on");
+    expect(button("#power-button").getAttribute("aria-label")).toBe("Disconnect VPN");
     button('[data-tab="servers"]').click();
+    expect(document.querySelector("h1")?.textContent).toBe("VPN servers");
+    expect(button("#ping-button").getAttribute("aria-label")).toBe("Measure latency");
     const favorite = button('[data-favorite-server-id="de"]'); favorite.focus();
     for (let i = 1; i <= 5; i++) emit({ ...snapshot, serverLatencies: { de: i } });
     expect(document.activeElement).toBe(favorite);
@@ -97,7 +108,8 @@ describe("Rendered desktop integration", () => {
     expect(bridge.setHomeRoad).toHaveBeenCalledWith(true);
     emit({ ...snapshot, homeRoad: { ...road, enabled: true, name: "<i>Дом</i>", mode: "direct", status: "online" } });
     expect(button("#home-road-switch").getAttribute("aria-checked")).toBe("true");
-    expect(document.querySelector("#home-road-title")?.closest("section")?.textContent).toContain("«<i>Дом</i>», домашний интернет мимо VPN");
+    expect(document.querySelector("#home-road-title")?.closest("section")?.textContent).toContain("“<i>Дом</i>”, home internet outside the VPN");
+    expect(document.querySelector("#home-road-title")?.closest("section")?.querySelector("i")).toBeNull();
     emit({ ...snapshot, homeRoad: { ...road, enabled: true, name: "Дом", mode: "direct", status: "online" }, status: "connected", settings: { ...snapshot.settings, killSwitch: true } });
     expect(document.querySelector(".setting-warning")).not.toBeNull();
     button("#home-road-cabinet-button").click();
@@ -140,6 +152,8 @@ describe("Rendered desktop integration", () => {
   it("signs in either way: shows this computer's QR or takes the code of a signed-in device", async () => {
     const signedOut = { ...snapshot, sessionAvailable: false, account: null };
     emit(signedOut);
+    expect(document.querySelector(".login h1")?.textContent).toBe("Welcome to Levik VPN");
+    expect(button("#login-button").textContent?.trim()).toBe("Sign in with Levik Account");
     button("#qr-login-button").click();
     await vi.waitFor(() => expect(document.querySelector(".login-qr svg")).not.toBeNull());
     expect(button('[data-login-qr="show"]').getAttribute("aria-pressed")).toBe("true");
@@ -148,7 +162,7 @@ describe("Rendered desktop integration", () => {
     expect(bridge.cancelLogin).toHaveBeenCalledTimes(cancels + 1);
     expect(document.querySelector(".login-qr")).toBeNull();
     const input = document.querySelector<HTMLInputElement>("#pairing-sign-in-code")!;
-    expect(document.querySelector('label[for="pairing-sign-in-code"]')).not.toBeNull();
+    expect(document.querySelector('label[for="pairing-sign-in-code"]')?.textContent).toBe("Code from another device");
     input.value = "abcd efgh jk23";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     expect(input.value).toBe("ABCD-EFGH-JK23");
@@ -167,7 +181,7 @@ describe("Rendered desktop integration", () => {
     expect(document.querySelector(".pairing-code")?.textContent).toBe("ABCD-EFGH-JK23");
     await vi.advanceTimersByTimeAsync(2_000);
     expect(bridge.devicePairingStatus).toHaveBeenCalledWith("74ea3429-0a7e-4f42-a4ef-50f019c13a39");
-    await vi.waitFor(() => expect(document.querySelector(".pairing-result")?.textContent).toContain("<b>Android TV</b> подключено"));
+    await vi.waitFor(() => expect(document.querySelector(".pairing-result")?.textContent).toContain("<b>Android TV</b> is connected"));
     expect(document.querySelector(".pairing-result b")).toBeNull();
     button('[data-pairing-mode="enter"]').click();
     const input = document.querySelector<HTMLInputElement>("#activation-code")!;
@@ -180,10 +194,11 @@ describe("Rendered desktop integration", () => {
   });
   it("marks a server going into maintenance in the list", () => {
     const end = new Date(2026, 9, 14, 14, 30).getTime();
+    const time = new Intl.DateTimeFormat("en", { hour: "2-digit", minute: "2-digit" }).format(end);
     emit({ ...snapshot, serverMaintenance: { de: end } });
     button('[data-tab="servers"]').click();
-    expect(document.querySelector('[data-server-id="de"] .server-maintenance')?.textContent).toBe("Обслуживание до 14:30");
-    expect(button('[data-server-id="de"]').getAttribute("aria-label")).toContain("обслуживание до 14:30");
+    expect(document.querySelector('[data-server-id="de"] .server-maintenance')?.textContent).toBe(`Maintenance until ${time}`);
+    expect(button('[data-server-id="de"]').getAttribute("aria-label")).toContain(`maintenance until ${time.toLocaleLowerCase("en")}`);
     expect(document.querySelector('[data-server-id="nl"] .server-maintenance')).toBeNull();
   });
   it("offers Automatic first in the list and on the home screen instead of a settings switch", () => {
@@ -192,7 +207,7 @@ describe("Rendered desktop integration", () => {
     const auto = button("#auto-server-button");
     expect(document.querySelector(".server-list > .server-card")?.contains(auto)).toBe(true);
     expect(auto.getAttribute("aria-pressed")).toBe("true");
-    expect(auto.textContent).toContain("Сейчас: ");
+    expect(auto.textContent).toContain("Current: ");
     // While Smart Auto chooses, no single server is marked as picked by hand.
     expect(button('[data-server-id="de"]').getAttribute("aria-pressed")).toBe("false");
     emit({ ...snapshot, settings: { ...snapshot.settings, automaticServer: false }, selectedServerId: "de" });
@@ -219,13 +234,21 @@ describe("Rendered desktop integration", () => {
     });
     button('[data-tab="servers"]').click();
     const country = button('[data-country-code="DE"]');
-    expect(country.textContent).toContain("2 сервера · от 34 мс");
+    expect(country.textContent).toContain("2 servers · from 34 ms");
+    const search = document.querySelector<HTMLInputElement>("#server-search-input")!;
+    for (const query of ["Germany", "Германия"]) {
+      search.value = query;
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+      expect(country.closest<HTMLElement>("[data-server-filter]")?.hidden).toBe(false);
+    }
+    search.value = "";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
     const toggle = button('[data-country-toggle="DE"]');
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     toggle.click();
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(document.getElementById("country-servers-DE")?.hidden).toBe(false);
-    expect(button('#country-servers-DE [data-server-id="nue"]').getAttribute("aria-label")).toBe("Выбрать Германия, Нюрнберг");
+    expect(button('#country-servers-DE [data-server-id="nue"]').getAttribute("aria-label")).toBe("Select Germany, Нюрнберг");
     expect(document.querySelectorAll('#country-servers-DE .protocol-option')).toHaveLength(2);
     country.click();
     expect(bridge.selectCountry).toHaveBeenCalledWith("DE");
@@ -236,10 +259,12 @@ describe("Rendered desktop integration", () => {
     const remote = { devices: [self, phone], commands: [], notes: {}, loadedAt: Date.now() };
     emit({ ...snapshot, remote });
     button('[data-tab="profile"]').click();
+    expect(document.querySelector("#remote-devices-title")?.textContent).toBe("My devices");
     expect(document.querySelector('[data-remote-device-id="self"]')).toBeNull();
     expect(document.querySelector(".remote-devices")?.innerHTML).toContain("&lt;i&gt;Pixel&lt;/i&gt;");
     const trigger = button('[data-remote-device-id="phone"]'); trigger.focus(); trigger.click();
     expect(document.querySelector('[role="dialog"]')?.contains(document.activeElement)).toBe(true);
+    expect(document.querySelector("#remote-dialog-title")?.textContent).toBe("Remote control: <i>Pixel</i>");
     expect(document.querySelector('[data-remote-command="disconnect"]')).toBeNull();
     emit({ ...snapshot, remote, downloadBytes: 5 });
     button('[data-remote-command="connect"]').click();
@@ -248,7 +273,7 @@ describe("Rendered desktop integration", () => {
     const id = "0b8f5f0e-7d1c-4d6f-9b6a-1d8f0e2a3b4d";
     emit({ ...snapshot, remote: { ...remote, commands: [{ id, deviceId: "phone", command: "collect_diagnostics", state: "delivered", detail: null }] } });
     expect(button('[data-remote-command="connect"]').getAttribute("aria-disabled")).toBe("true");
-    expect(document.querySelector("#remote-dialog-status")?.textContent).toContain("выполняет");
+    expect(document.querySelector("#remote-dialog-status")?.textContent).toContain("is running it");
     emit({ ...snapshot, remote: { ...remote, commands: [{ id, deviceId: "phone", command: "collect_diagnostics", state: "done", detail: "sealed" }], notes: { [id]: "https://note.leviknet.org/a#b" } } });
     button(`[data-remote-note="${id}"]`).click();
     expect(bridge.openRemoteNote).toHaveBeenCalledWith(id);
@@ -258,6 +283,7 @@ describe("Rendered desktop integration", () => {
     emit({ ...snapshot });
     button('[data-tab="profile"]').click();
     button("#support-button").click();
+    expect(document.querySelector("#support-dialog-title")?.textContent).toBe("Report a problem");
     expect(document.querySelector(".diagnosis")?.getAttribute("aria-busy")).toBe("true");
     await Promise.resolve(); await Promise.resolve();
     expect(bridge.diagnose).toHaveBeenCalledTimes(1);
@@ -276,14 +302,33 @@ describe("Rendered desktop integration", () => {
     };
     emit({ ...snapshot, drop: { ...snapshot.drop, available: true, loadedAt: Date.now(), devices: [{ deviceId: "phone", name: "Pixel", platform: "android", ready: true, supported: true }], transfers: [transfer] } });
     const card = document.querySelector('.drop-dock [data-dock-id="11111111-2222-4333-8444-555555555555"]');
-    expect(card?.querySelector(".dock-code")?.getAttribute("aria-label")).toBe("Код 123 456");
+    expect(card?.querySelector(".dock-code")?.getAttribute("aria-label")).toBe("Code 123 456");
     expect(card?.textContent).toContain("photo.jpg");
     button('.drop-dock [data-dock-action="accept"]').click();
     await Promise.resolve();
     expect(bridge.answerDrop).toHaveBeenCalledWith(transfer.id, "accept", "123 456");
     // Once received, the same card says so; files the window never saw open get none.
     emit({ ...snapshot, drop: { ...snapshot.drop, available: true, loadedAt: Date.now(), devices: [], transfers: [{ ...transfer, state: "done", prompt: null, doneBytes: 2048, finishedAt: Date.now() }, { ...transfer, id: "old", state: "done", prompt: null }] } });
-    expect(document.querySelector('.drop-dock [data-dock-id="11111111-2222-4333-8444-555555555555"]')?.textContent).toContain("Получено");
+    expect(document.querySelector('.drop-dock [data-dock-id="11111111-2222-4333-8444-555555555555"]')?.textContent).toContain("Received");
     expect(document.querySelector('.drop-dock [data-dock-id="old"]')).toBeNull();
+  });
+  it("updates English statistics and saves settings using their existing values", () => {
+    emit({ ...snapshot, downloadBytes: 1024, trafficHistory: [{ date: "2026-11-28", downloadBytes: 2048, uploadBytes: 1024 }] });
+    button('[data-tab="stats"]').click();
+    expect(document.querySelector("h1")?.textContent).toBe("Connection statistics");
+    expect(document.querySelector("[data-download-bytes]")?.textContent).toBe("1.0 KB");
+    expect(document.querySelector("#traffic-history-title")?.textContent).toBe("Traffic history");
+    expect(document.querySelector(".traffic-history")?.textContent).toContain("2.0 KB");
+    emit({ ...snapshot, downloadBytes: 4096, logs: ["Log detail"] });
+    expect(document.querySelector("[data-download-bytes]")?.textContent).toBe("4.0 KB");
+    expect(document.querySelector(".log-view")?.textContent).toBe("Log detail");
+    button('[data-tab="profile"]').click();
+    expect(document.querySelector("h1")?.textContent).toBe("Profile and settings");
+    expect(document.querySelector("#advanced-settings summary")?.textContent).toBe("Advanced network settings");
+    const routing = document.querySelector<HTMLSelectElement>("#routing-mode")!;
+    expect(routing.querySelector('option[value="bypassRu"]')?.textContent).toBe("Sites outside Russia");
+    routing.value = "bypassRu";
+    routing.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(bridge.updateSettings).toHaveBeenCalledWith({ routingMode: "bypassRu" });
   });
 });

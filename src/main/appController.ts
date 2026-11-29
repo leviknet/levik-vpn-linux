@@ -1,3 +1,4 @@
+import { resolveDesktopLocale } from "../desktop-core/shared/locale";
 import { isIPv4 } from "node:net";
 import { GuestConnection } from "./vpn/guestConnection";
 import { guestInterface, parseGuestInvitation } from "./vpn/guestSession";
@@ -481,6 +482,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
       secrets: this.secureStore,
       statePath: join(app.getPath("userData"), "levikdrop", "state.json"),
       platform: "linux",
+      locale: resolveDesktopLocale(app.getPreferredSystemLanguages?.() ?? []),
       defaultFolder: app.getPath("downloads"),
       // Linux has no common "downloaded" mark; nothing gets an executable bit.
       markDownloaded: async () => {},

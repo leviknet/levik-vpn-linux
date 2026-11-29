@@ -1,9 +1,10 @@
+// @vitest-environment jsdom
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { TrafficHistory } from "../src/desktop-core/main/platform/trafficHistory";
-import { TrafficRates, trafficHistoryMarkup } from "../src/desktop-core/renderer/traffic";
+import { TrafficRates, trafficHistoryMarkup, trafficStatsMarkup, updateTrafficChart, updateTrafficHistory } from "../src/desktop-core/renderer/traffic";
 
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), "levik-traffic-test-")); });
@@ -81,5 +82,23 @@ describe("Traffic rates and history rendering", () => {
     expect(markup).toContain('<th scope="col">Получено</th>');
     expect(markup.indexOf("2026-11-29")).toBeLessThan(markup.indexOf("2026-11-28"));
     expect(markup).not.toContain("onerror");
+  });
+
+  it("displays English chart labels, rate units, history columns, and dates", () => {
+    const root = document.createElement("div");
+    root.innerHTML = trafficStatsMarkup("en");
+    updateTrafficChart(root, new TrafficRates(), String, "en");
+    updateTrafficHistory(root, [{ date: "2026-11-29", downloadBytes: 30, uploadBytes: 5 }], String, "en");
+
+    expect(root.querySelector("#traffic-speed-title")?.textContent).toBe("Connection speed");
+    expect(root.querySelector("[data-speed-download]")?.textContent).toBe("0/s");
+    expect(root.querySelector("[data-speed-upload]")?.textContent).toBe("0/s");
+    expect(root.querySelectorAll("thead th")[1]?.textContent).toBe("Downloaded");
+    expect(root.querySelector("time")?.textContent).toBe("Nov 29");
+  });
+
+  it("keeps the default Russian empty state and localizes the English one", () => {
+    expect(trafficHistoryMarkup([], String)).toBe('<p class="card-caption">Данные появятся после подключения и передачи трафика.</p>');
+    expect(trafficHistoryMarkup([], String, "en")).toContain("Traffic will appear here once you connect and transfer data.");
   });
 });

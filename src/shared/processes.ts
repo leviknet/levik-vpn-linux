@@ -43,8 +43,10 @@ export function sortProcessList(processes: readonly LinuxProcess[], selected: re
     || left.name.localeCompare(right.name, "ru", { sensitivity: "base" }));
 }
 
-export function processStatusLabel(process: LinuxProcess): string {
-  if (process.running === true) return process.path ?? "Запущено · путь недоступен";
-  if (process.running === false) return "Процесс сейчас не запущен";
-  return process.path ?? "Состояние процесса неизвестно";
+const processStatusLabels = { running: "Запущено · путь недоступен", idle: "Процесс сейчас не запущен", unknown: "Состояние процесса неизвестно" };
+
+export function processStatusLabel(process: LinuxProcess, labels = processStatusLabels): string {
+  if (process.running === true) return process.path ?? labels.running;
+  if (process.running === false) return labels.idle;
+  return process.path ?? labels.unknown;
 }

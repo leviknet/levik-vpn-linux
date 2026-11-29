@@ -32,7 +32,7 @@ import {
   parseRemoteDevices,
   sealForReply,
 } from "../src/main/platform/remoteCommands";
-import { remoteStatusText } from "../src/shared/remote";
+import { remoteCommandLabel, remoteIdleHint, remoteStatusText } from "../src/shared/remote";
 
 const ID = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const NOTE = "https://note.leviknet.org/abcDEF123#key_-9";
@@ -84,6 +84,14 @@ describe("remote command parsing", () => {
       .toContain("когда откроет Levik VPN");
     expect(remoteStatusText({ id: ID(1), deviceId: "phone", command: "check_update", state: "done", detail: "available:2.8.0" }, phone))
       .toContain("2.8.0");
+  });
+
+  it("localizes built-in remote status and preserves command IDs and version details", () => {
+    const phone = { deviceId: "phone", name: "Pixel", platform: "android" as const, appVersion: null, current: false, remote: true, online: false, vpnConnected: false, country: null };
+    expect(remoteIdleHint(phone, "en")).toContain("Levik VPN");
+    expect(remoteCommandLabel("collect_diagnostics", "en")).toBe("Collect diagnostics");
+    expect(remoteCommandLabel("other", "en")).toBe("other");
+    expect(remoteStatusText({ id: ID(1), deviceId: "phone", command: "check_update", state: "done", detail: "available:2.8.0" }, phone, "en")).toContain("2.8.0");
   });
 });
 
