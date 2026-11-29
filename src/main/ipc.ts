@@ -13,8 +13,8 @@ import { listLinuxProcesses, linuxProcessFromPath } from "./linux/processes";
 import { isAllowedExternalUrl, isCabinetTarget } from "./platform/links";
 import { isPairingId } from "./platform/devicePairing";
 
-export function registerIpc(controller: AppController, window: BrowserWindow, locale: DesktopLocale): void {
-  const copy = nativeMessages(locale).dialog;
+export function registerIpc(controller: AppController, window: BrowserWindow, locale: DesktopLocale | (() => DesktopLocale)): void {
+  const copy = () => nativeMessages(typeof locale === "function" ? locale() : locale).dialog;
   ipcMain.handle(IPC.snapshot, () => controller.snapshot());
   ipcMain.handle(IPC.login, async (_event, shouldOpenExternal: unknown = true) => {
     if (typeof shouldOpenExternal !== "boolean") throw new Error("Некорректный способ входа");
@@ -55,8 +55,8 @@ export function registerIpc(controller: AppController, window: BrowserWindow, lo
   ipcMain.handle(IPC.disconnectGuest, () => controller.disconnectGuest());
   ipcMain.handle(IPC.importGuestInvite, async () => {
     const result = await dialog.showOpenDialog(window, {
-      title: copy.guestInviteLinux, buttonLabel: copy.connect,
-      properties: ["openFile", "dontAddToRecent"], filters: [{ name: copy.guestInviteFilter, extensions: ["txt", "levik"] }],
+      title: copy().guestInviteLinux, buttonLabel: copy().connect,
+      properties: ["openFile", "dontAddToRecent"], filters: [{ name: copy().guestInviteFilter, extensions: ["txt", "levik"] }],
     });
     if (result.canceled || !result.filePaths[0]) return;
     const file = await open(result.filePaths[0], "r");
@@ -81,8 +81,8 @@ export function registerIpc(controller: AppController, window: BrowserWindow, lo
   ipcMain.handle(IPC.listProcesses, () => listLinuxProcesses());
   ipcMain.handle(IPC.selectExecutable, async () => {
     const result = await dialog.showOpenDialog(window, {
-      title: copy.selectLinuxApp,
-      buttonLabel: copy.add,
+      title: copy().selectLinuxApp,
+      buttonLabel: copy().add,
       properties: ["openFile", "dontAddToRecent"],
     });
     const filePath = result.filePaths[0];
@@ -145,8 +145,8 @@ export function registerIpc(controller: AppController, window: BrowserWindow, lo
     let files: string[];
     if (paths === null) {
       const result = await dialog.showOpenDialog(window, {
-        title: copy.filesToSend,
-        buttonLabel: copy.send,
+        title: copy().filesToSend,
+        buttonLabel: copy().send,
         properties: ["openFile", "multiSelections", "dontAddToRecent"],
       });
       if (result.canceled) return;
@@ -170,8 +170,8 @@ export function registerIpc(controller: AppController, window: BrowserWindow, lo
   });
   ipcMain.handle(IPC.chooseDropFolder, async () => {
     const result = await dialog.showOpenDialog(window, {
-      title: copy.dropFolder,
-      buttonLabel: copy.choose,
+      title: copy().dropFolder,
+      buttonLabel: copy().choose,
       defaultPath: controller.snapshot().drop.folder,
       properties: ["openDirectory", "createDirectory", "dontAddToRecent"],
     });

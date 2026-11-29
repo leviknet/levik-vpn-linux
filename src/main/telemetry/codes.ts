@@ -5,6 +5,7 @@ export type ProtocolName =
   | "vless-reality" | "vless-xhttp" | "vless-ws" | "vless-grpc" | "vless-tcp"
   | "hysteria2" | "tuic" | "trojan" | "shadowsocks" | "relay" | "yandex" | "other";
 
+export { classifyCoreLogLine } from "../../desktop-core/main/telemetry/coreLog";
 export { probeErrorCode } from "../../desktop-core/main/telemetry/probeErrorCode";
 
 /**

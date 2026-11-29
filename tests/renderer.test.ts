@@ -249,9 +249,25 @@ describe("Rendered desktop integration", () => {
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(document.getElementById("country-servers-DE")?.hidden).toBe(false);
     expect(button('#country-servers-DE [data-server-id="nue"]').getAttribute("aria-label")).toBe("Select Germany, Нюрнберг");
+    expect(document.querySelectorAll('#country-servers-DE .protocol-option')).toHaveLength(0);
+    emit({ ...snapshot, settings: { ...snapshot.settings, advancedMode: true },
+      selectedServerId: "nl", servers: [at("fra", "Франкфурт", "fra.example.net"),
+        at("fra-hy2", "Франкфурт", "fra.example.net", "hysteria2"), at("nue", "Нюрнберг", "nue.example.net"), snapshot.servers[1]!] });
     expect(document.querySelectorAll('#country-servers-DE .protocol-option')).toHaveLength(2);
     country.click();
     expect(bridge.selectCountry).toHaveBeenCalledWith("DE");
+  });
+  it("blocks sign-in and navigation until a required update is cleared", () => {
+    emit({ ...snapshot, sessionAvailable: false, account: null,
+      update: { status: "available", version: "1.2.3", progress: null, message: null, required: true } });
+    expect(document.getElementById("required-update-title")?.textContent).toContain("1.2.3");
+    expect(document.querySelector("#power-button")).toBeNull();
+    press("Escape");
+    press("4", true);
+    expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
+    expect(button("#required-update-button").textContent).toContain("Download");
+    emit(snapshot);
+    expect(document.getElementById("required-update-title")).toBeNull();
   });
   it("sends remote commands to another app once, waits for the answer and opens its diagnostics", () => {
     const phone = { deviceId: "phone", name: "<i>Pixel</i>", platform: "android" as const, appVersion: "2.7.30", current: false, remote: true, online: true, vpnConnected: true, country: "DE" };
