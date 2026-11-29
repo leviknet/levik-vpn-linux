@@ -160,7 +160,7 @@ const feed = createServer((request, response) => {
 });
 const feedPort = await listen(feed);
 env.LEVIK_UPDATE_URL = `http://127.0.0.1:${feedPort}`;
-env.LEVIK_API_ORIGIN = env.LEVIK_UPDATE_URL;
+delete env.LEVIK_API_ORIGIN;
 const portProbe = createServer();
 const port = await listen(portProbe);
 await new Promise((ready) => portProbe.close(ready));
@@ -176,12 +176,14 @@ try {
   const identityPath = join(profile, "secure-v1", "device_identity.json");
   const originalIdentity = await readFile(identityPath);
   assert.equal(await snapshot("settings.theme"), "dark");
+  console.log(`Initialized the published AppImage ${baselineVersion} with isolated encrypted settings`);
 
   await page.evaluate("window.levik.checkForUpdates()");
   await eventually("checking the candidate feed", async () => (await snapshot("update")).status === "available");
   assert.equal((await snapshot("update")).version, version);
   await page.evaluate("void window.levik.downloadUpdate()");
   await eventually("downloading the candidate AppImage", async () => (await snapshot("update")).status === "downloaded", 90_000);
+  console.log(`The published AppImage downloaded candidate ${version}`);
   await page.evaluate("setTimeout(() => void window.levik.installUpdate(), 50); true");
   page.close();
   page = null;
