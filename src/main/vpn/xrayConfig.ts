@@ -1,3 +1,4 @@
+import { withXhttpMux } from "../../desktop-core/main/vpn/xhttpMux";
 import { EXTERNAL_AUTO_ID } from "../../shared/externalPool";
 import { withServiceRoutes } from "./serviceRoutes";
 import { isIP } from "node:net";
@@ -24,23 +25,36 @@ const BLOCKED_DOMAINS = [
   "domain:x.com", "domain:twitter.com", "domain:twimg.com", "domain:openai.com", "domain:chatgpt.com",
   "domain:oaistatic.com", "domain:oaiusercontent.com", "domain:claude.ai", "domain:anthropic.com",
   "domain:notion.so", "domain:notion.site", "domain:discord.com", "domain:discordapp.com",
-  "domain:discord.gg", "domain:canva.com", "domain:linkedin.com", "domain:licdn.com",
+  "domain:discord.gg", "domain:discord.media", "domain:discordapp.net", "domain:discordcdn.com",
+  "geosite:discord", "domain:canva.com", "domain:linkedin.com", "domain:licdn.com",
   "domain:spotify.com", "domain:rutracker.org", "domain:flibusta.is", "domain:meduza.io",
   "domain:bbc.com", "domain:dw.com", "domain:svoboda.org", "domain:rferl.org",
   "domain:zona.media", "domain:theins.ru", "domain:novayagazeta.eu", "domain:holod.media",
   "domain:vpngenerator.org", "domain:ntc.party",
 ];
+// Public resolvers that authenticate their DoH service by hostname.
+const DOH_HOSTS: Readonly<Record<string, string>> = {
+  "8.8.8.8": "dns.google", "8.8.4.4": "dns.google",
+  "9.9.9.9": "dns.quad9.net", "149.112.112.112": "dns.quad9.net",
+  "94.140.14.14": "dns.adguard-dns.com", "94.140.15.15": "dns.adguard-dns.com",
+  "94.140.14.140": "unfiltered.adguard-dns.com", "94.140.14.141": "unfiltered.adguard-dns.com",
+  "94.140.14.15": "family.adguard-dns.com", "94.140.15.16": "family.adguard-dns.com",
+};
+
 export function buildXrayConfig(
   profile: PreparedTunnelProfile,
   server: TunnelServer,
   settings: AppSettings,
+  russianCidrs: readonly string[] = RUSSIAN_IPS,
+  xhttpMuxHosts: readonly string[] = [],
 ): Record<string, unknown> {
+  const muxHosts = new Set(xhttpMuxHosts);
   if (server.id === EXTERNAL_AUTO_ID) throw new Error("Сначала проверьте безлимитные серверы");
   profile = { ...profile, servers: profile.servers.filter((item) => item.id !== EXTERNAL_AUTO_ID) };
-  const selectedOutbound = server.trustTunnel ? {
+  const selectedOutbound = server.trustTunnel || server.tuic ? {
     tag: server.tag, protocol: "vless",
     settings: { vnext: [{ address: "127.0.0.1", port: 1, users: [{ id: "00000000-0000-4000-8000-000000000000", encryption: "none" }] }] },
-  } : withEndpointResolution(withAntiDpi(server, settings));
+  } : withEndpointResolution(withXhttpMux(withAntiDpi(server, settings), muxHosts));
   const bootstrapDomains = endpointDomains(server.outbound);
   const directDomains = [...profile.directDomains];
   const proxyDomains = [...profile.proxyDomains];
@@ -67,13 +81,18 @@ export function buildXrayConfig(
     ...(directDomains.length ? [{ type: "field", domain: unique(directDomains), outboundTag: "direct" }] : []),
     ...(settings.routingMode === "bypassRu" ? [
       { type: "field", domain: RUSSIAN_GEOSITES, outboundTag: "direct" },
-      { type: "field", ip: RUSSIAN_IPS, outboundTag: "direct" },
+      { type: "field", ip: russianCidrs, outboundTag: "direct" },
     ] : []),
   ];
   if (settings.routingMode === "blockedOnly" && settings.splitTunnelMode !== "only") {
     rules.push({ type: "field", network: "tcp,udp", outboundTag: "direct" });
   }
 
+  const dohHost = settings.useDoh ? DOH_HOSTS[settings.dnsServer] : undefined;
+  const dnsServers = settings.useDoh
+    ? [`https://${dohHost ?? settings.dnsServer}/dns-query`]
+    : [settings.dnsServer];
+  if (settings.useDoh && settings.dnsServer === "1.1.1.1") dnsServers.push("https://8.8.8.8/dns-query");
   return withServiceRoutes({
     // Temporary bypass diagnostics: Xray emits ruleTag hits (including tcp:/udp:)
     // at info level. Keep ordinary connections at the existing warning level.
@@ -81,9 +100,10 @@ export function buildXrayConfig(
     api: { tag: "levik-api", listen: XRAY_STATS_ENDPOINT, services: ["StatsService"] },
     dns: {
       tag: "levik-dns",
+      ...(dohHost ? { hosts: { [dohHost]: settings.dnsServer } } : {}),
       servers: [
         ...(bootstrapDomains.length ? [{ address: "https+local://1.1.1.1/dns-query", domains: bootstrapDomains.map((domain) => `full:${domain}`), skipFallback: true, finalQuery: true }] : []),
-        ...(settings.useDoh ? [{ address: "https://1.1.1.1/dns-query", skipFallback: false }] : [settings.dnsServer]),
+        ...dnsServers,
       ],
       queryStrategy: "UseIP",
     },
@@ -94,7 +114,7 @@ export function buildXrayConfig(
     outbounds: [
       selectedOutbound,
       { tag: "direct", protocol: "freedom", settings: { domainStrategy: "UseIP" } },
-      ...(settings.antiDpiEnabled && server.outbound.protocol !== "hysteria" ? [{
+      ...(settings.antiDpiEnabled && !server.tuic && server.outbound.protocol !== "hysteria" ? [{
         tag: "levik-fragment",
         protocol: "freedom",
         streamSettings: { sockopt: { domainStrategy: "ForceIP" } },
@@ -115,7 +135,7 @@ export function buildXrayConfig(
   }, { policy: profile.serviceRoutes, selected: server, servers: profile.servers,
     automaticServer: settings.automaticServer,
     ...(settings.splitTunnelMode === "only" ? { onlyProcesses: processes, insertionIndex: includedAppRule ? rules.indexOf(includedAppRule) : rules.length } : {}), directTag: "direct",
-    prepareOutbound: (candidate) => withEndpointResolution(withAntiDpi(candidate, settings)) });
+    prepareOutbound: (candidate) => withEndpointResolution(withXhttpMux(withAntiDpi(candidate, settings), muxHosts)) });
 }
 
 function withAntiDpi(server: TunnelServer, settings: AppSettings): Record<string, unknown> {

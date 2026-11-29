@@ -1,6 +1,7 @@
+import { KeyboardNavigation, patchHtml, tabKeyShortcut } from "../desktop-core/renderer/accessibility";
+import { TrafficRates, trafficStatsMarkup, updateTrafficChart, updateTrafficHistory } from "../desktop-core/renderer/traffic";
 import { EXTERNAL_AUTO_ID } from "../shared/externalPool";
 import { renderGuestScreen } from "./guest";
-import { KeyboardNavigation, patchHtml } from "./accessibility";
 import type { AppSettings, AppSnapshot, AppTab, DiagnosisAction, DiagnosisSummary, TunnelServer, LinuxProcess, PendingApproval } from "../shared/contracts";
 import { isDiagnosisAction } from "../shared/contracts";
 import { shouldShowLogin } from "../shared/sessionState";
@@ -69,6 +70,7 @@ const DROP_STALE_MS = 30_000;
 
 
 const root = requiredElement("app");
+const trafficRates = new TrafficRates();
 const dropUi = mountDropUi({
   drop: () => (state && state.account && state.drop.available && !shouldShowLogin(state) ? state.drop : null),
   icon,
@@ -91,25 +93,29 @@ const pairingUi = mountPairingUi({
   pairingVisible: () => Boolean(state && !shouldShowLogin(state) && !state.guest && !guestScreenOpen && activeTab === "profile"),
   listen,
 });
-const keyboard = new KeyboardNavigation(root, () => {
-  const approval = visibleApproval();
-  if (approval) {
-    if (!answeringApproval) hideApproval(approval.id);
-  } else if (showProcessDialog) closeProcessDialog();
-  else if (devicesSubscriptionId) closeDevicesDialog();
-  else if (remoteDeviceId) closeRemoteDialog();
-  else if (supportDialog && !supportDialog.creating) closeSupportDialog();
-});
+const keyboard = new KeyboardNavigation(root, (modal) => {
+  switch (modal.getAttribute("aria-labelledby")) {
+    case "approval-title": {
+      const approval = visibleApproval();
+      if (approval && !answeringApproval) {
+        hideApproval(approval.id);
+      }
+      break;
+    }
+    case "process-dialog-title": closeProcessDialog(); break;
+    case "devices-dialog-title": closeDevicesDialog(); break;
+    case "remote-dialog-title": closeRemoteDialog(); break;
+    case "support-dialog-title": if (!supportDialog?.creating) closeSupportDialog(); break;
+  }
+}, true);
 let eventBindings = new AbortController();
 function listen<K extends keyof HTMLElementEventMap>(element: HTMLElement | null, type: K, handler: (event: HTMLElementEventMap[K]) => void): void {
-  element?.addEventListener(type, (event) => {
-    if (element.getAttribute("aria-disabled") === "true") { event.preventDefault(); return; }
-    handler(event);
-  }, { signal: eventBindings.signal });
+  element?.addEventListener(type, handler, { signal: eventBindings.signal });
 }
 
 void window.levik.snapshot().then((snapshot) => {
   state = snapshot;
+  trafficRates.sample(snapshot, performance.now());
   render();
 });
 
@@ -120,6 +126,7 @@ window.levik.onNavigate((tab) => {
 });
 
 window.levik.onSnapshot((snapshot) => {
+  if (snapshot.status !== state?.status || snapshot.sessionStartedAt !== state?.sessionStartedAt) trafficRates.sample(snapshot, performance.now());
   state = snapshot;
   if (loginWaiting && snapshot.loginPending) loginSeenPending = true;
   if (snapshot.sessionAvailable || (loginWaiting && loginSeenPending && !snapshot.loginPending)) clearLoginWaiting();
@@ -132,18 +139,28 @@ window.levik.onSnapshot((snapshot) => {
   }
 });
 
-setInterval(() => {
+const sessionDurationTimer = setInterval(() => {
+  if (document.hidden) return;
+  if (state) {
+    trafficRates.sample(state, performance.now());
+    updateTrafficChart(root, trafficRates, formatBytes);
+  }
   document.querySelectorAll<HTMLElement>("[data-session-duration]").forEach((element) => {
     element.textContent = formatDuration(sessionSeconds());
   });
 }, 1_000);
+window.addEventListener("pagehide", () => clearInterval(sessionDurationTimer), { once: true });
 
 function render(preserveScroll = true): void {
   keyboard.beforeRender();
   eventBindings.abort();
   eventBindings = new AbortController();
   try { renderContent(preserveScroll); }
-  finally { keyboard.afterRender(); }
+  finally {
+    keyboard.afterRender();
+    updateTrafficChart(root, trafficRates, formatBytes);
+    updateTrafficHistory(root, state?.trafficHistory ?? [], formatBytes);
+  }
 }
 
 function renderContent(preserveScroll: boolean): void {
@@ -187,7 +204,7 @@ function renderContent(preserveScroll: boolean): void {
           <div class="status-subtitle">${escapeHtml(state.statusDetail ?? "VPN готов к подключению")}</div>
         </div>
       </aside>
-      <main class="content"><div class="content-inner">${renderAnnouncements()}${renderTelemetryNotice()}${renderPage()}</div></main>
+      <main class="content"><div class="content-inner">${activeTab === "home" ? renderUpdateNews() + renderUpdateNotice() : ""}${renderAnnouncements()}${renderTelemetryNotice()}${renderPage()}</div></main>
     </div>
     ${showProcessDialog ? renderProcessDialog() : ""}
     ${devicesSubscriptionId ? renderDevicesDialog(devicesSubscriptionId) : ""}
@@ -256,6 +273,7 @@ function renderLogin(): void {
     if (uri) void run(() => window.levik.openExternal(uri));
   });
   listen(document.getElementById("login-button"), "click", () => void beginLogin("browser"));
+  listen(document.getElementById("guest-open"), "click", openGuestScreen);
   listen(document.getElementById("qr-login-button"), "click", () => {
     qrPanel = "show";
     void beginLogin("qr");
@@ -313,15 +331,17 @@ function renderHome(): string {
         <label class="home-server-picker">
           <span class="home-server-flag" aria-hidden="true">${countryFlagSvg(server?.countryCode ?? null)}</span>
           <select id="home-server-select" aria-label="Сервер быстрого подключения" ${state.servers.length ? "" : "disabled"}>
-            ${state.servers.length ? `<option value="auto" ${state.settings.automaticServer ? "selected" : ""}>${escapeHtml(state.settings.automaticServer && automaticServerName() ? `Автоматически · ${automaticServerName()}` : "Автоматически")}</option>${state.servers.some((server) => server.id === EXTERNAL_AUTO_ID) ? `<option value="${EXTERNAL_AUTO_ID}" ${manualServerId() === EXTERNAL_AUTO_ID ? "selected" : ""}>Безлимитные серверы · Автовыбор</option>` : ""}${groupByCountry(state.servers.filter((server) => server.id !== EXTERNAL_AUTO_ID)).map(serverOptions).join("")}` : `<option>Сервер не выбран</option>`}
+            ${state.servers.length ? `<option value="auto" ${state.settings.automaticServer ? "selected" : ""}>${escapeHtml(state.settings.automaticServer && automaticServerName() ? `Автоматически · ${automaticServerName()}` : "Автовыбор")}</option>${state.servers.some((server) => server.id === EXTERNAL_AUTO_ID) ? `<option value="${EXTERNAL_AUTO_ID}" ${manualServerId() === EXTERNAL_AUTO_ID ? "selected" : ""}>Безлимитные серверы · Автовыбор</option>` : ""}${groupByCountry(state.servers.filter((server) => server.id !== EXTERNAL_AUTO_ID)).map(serverOptions).join("")}` : `<option>Сервер не выбран</option>`}
           </select>
         </label>
         <div class="connection-detail">${escapeHtml(state.statusDetail ?? "Нажмите кнопку, чтобы включить защиту")}</div>
+        ${state.pauseUntil ? `<p class="connection-detail">VPN на паузе до ${escapeHtml(new Intl.DateTimeFormat("ru", { hour: "2-digit", minute: "2-digit" }).format(state.pauseUntil))}</p>` : ""}
+        ${state.status === "error" ? `<button class="button compact" id="home-diagnosis-button">Почему не работает?</button>` : ""}
         ${externalPoolProgress()}
       </section>
       <div class="side-stack">
         <section class="compact-card card"><h2 class="card-title">Текущая сессия</h2><div class="card-caption">Счётчики рассчитываются локально</div><div class="metric-grid"><div class="metric"><div class="metric-label">Время</div><div class="metric-value" data-session-duration>${formatDuration(sessionSeconds())}</div></div><div class="metric"><div class="metric-label">Режим</div><div class="metric-value">${routingTitle(state.settings.routingMode)}</div></div></div></section>
-        <section class="compact-card card"><h2 class="card-title">Защита соединения</h2><div class="card-caption">Автовосстановление туннеля и защищённый DNS</div><div class="metric-grid"><div class="metric"><div class="metric-label">Auto-Healing</div><div class="metric-value">${state.settings.autoReconnect ? "Вкл." : "Выкл."}</div></div><div class="metric"><div class="metric-label">DNS</div><div class="metric-value">${escapeHtml(state.settings.dnsServer)}</div></div></div></section>
+        <section class="compact-card card"><h2 class="card-title">Защита соединения</h2><div class="card-caption">Автовосстановление туннеля и защищённый DNS</div><div class="metric-grid"><div class="metric"><div class="metric-label">Переподключение</div><div class="metric-value">${state.settings.autoReconnect ? "Вкл." : "Выкл."}</div></div><div class="metric"><div class="metric-label">DNS</div><div class="metric-value">${state.settings.useDoh ? "Шифруется" : "Обычный"}</div></div></div></section>
       </div>
     </div>`;
 }
@@ -378,8 +398,7 @@ function serverOptions(country: CountryGroup): string {
   return country.nodes.map((node) => {
     const variant = activeVariant(node, state?.selectedServerId ?? null);
     const name = country.nodes.length > 1 ? `${title} · ${node.label}` : title;
-    const text = node.variants.length > 1 ? `${name} · ${serverProtocolShortLabel(variant)}` : name;
-    return `<option value="${escapeAttribute(variant.id)}" ${variant.id === manualServerId() ? "selected" : ""}>${escapeHtml(text)}</option>`;
+    return `<option value="${escapeAttribute(variant.id)}" ${variant.id === manualServerId() ? "selected" : ""}>${escapeHtml(name)}</option>`;
   }).join("");
 }
 
@@ -481,6 +500,7 @@ function renderStats(): string {
       ${statCard("download", formatBytes(state.downloadBytes), "Загружено", false, "data-download-bytes")}
       ${statCard("upload", formatBytes(state.uploadBytes), "Отправлено", false, "data-upload-bytes")}
     </div>
+    ${trafficStatsMarkup()}
     <section class="logs card"><h2 class="card-title">Журнал диагностики</h2><div class="card-caption">Секреты и содержимое трафика не записываются</div><div class="log-view">${escapeHtml(state.logs.join("\n") || "Событий пока нет")}</div></section>`;
 }
 
@@ -509,9 +529,15 @@ function renderProfile(): string {
         ${switchSetting("Автовосстановление", "Перезапускать туннель после сбоя", "autoReconnect", state.settings.autoReconnect)}
         ${switchSetting("Автоподключение", "Подключаться при запуске Levik VPN", "autoConnectOnLaunch", state.settings.autoConnectOnLaunch)}
         ${switchSetting("Kill Switch", "Не выпускать трафик мимо активного туннеля", "killSwitch", state.settings.killSwitch)}
+        ${switchSetting("Обновления при выходе", "Скачивать в фоне и устанавливать при выходе из приложения", "autoInstallUpdates", state.settings.autoInstallUpdates ?? false)}
+        <details class="advanced-settings" id="advanced-settings" ${advancedSettingsOpen ? "open" : ""}>
+          <summary>Расширенные настройки сети</summary>
         ${switchSetting("DNS over HTTPS", "Шифровать DNS-запросы", "useDoh", state.settings.useDoh)}
+        <label class="setting-row" for="dns-server"><span><span class="setting-name">DNS-сервер</span><span class="setting-help">${state.settings.useDoh ? "Для своего сервера нужен HTTPS на /dns-query" : "IPv4-адрес DNS-сервера"}</span></span><input id="dns-server" class="dns-server-input" value="${escapeAttribute(state.settings.dnsServer)}" list="dns-presets" inputmode="decimal" maxlength="15"></label>
+        <datalist id="dns-presets"><option value="1.1.1.1">Cloudflare</option><option value="8.8.8.8">Google</option><option value="94.140.14.14">AdGuard</option><option value="9.9.9.9">Quad9</option></datalist>
         ${switchSetting("Защита от DNS-утечек", "Направлять DNS через VPN и блокировать внешние DNS-запросы", "preventDnsLeaks", state.settings.preventDnsLeaks)}
         ${switchSetting("Anti-DPI", "Фрагментировать TLS ClientHello для обхода фильтрации", "antiDpiEnabled", state.settings.antiDpiEnabled)}
+        </details>
         ${selectSetting("Раздельное туннелирование", "Маршрутизация по процессам Linux", "split-tunnel-mode", state.settings.splitTunnelMode, [["off","Выключено"],["bypass","Исключить выбранные"],["only","Только выбранные"]])}
         ${state.settings.splitTunnelMode !== "off" ? `<div class="setting-row"><div><div class="setting-name">Приложения</div><div class="setting-help">${state.settings.splitTunnelProcesses.length ? `Выбрано: ${resolveProcessCompanions(state.settings.splitTunnelProcesses).length}` : "Выберите процессы из запущенных приложений"}</div></div><button class="button compact" id="process-picker-button">${icon("process")} Выбрать</button></div>` : ""}
         ${switchSetting("Запуск при входе в Linux", "Открывать Levik VPN после входа", "launchAtLogin", state.settings.launchAtLogin)}
@@ -532,6 +558,35 @@ function syncHelp(): string {
   const base = "Маршрутизация, Kill Switch, DoH и Anti-DPI общие для ваших приложений Levik VPN";
   const syncedAt = state?.settings.syncSettings ? state.settingsSyncedAt : null;
   return syncedAt ? `${base}. Синхронизировано в ${new Date(syncedAt).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}` : base;
+}
+
+let advancedSettingsOpen = false;
+let updateNewsDismissed = false;
+
+function renderUpdateNews(): string {
+  const news = state?.updateNews;
+  if (!news || updateNewsDismissed) return "";
+  return `<section class="card announcement" aria-labelledby="update-news-title">
+    <div class="announcement-copy">
+      <h2 class="card-title" id="update-news-title">Что нового в версии ${escapeHtml(news.version)}</h2>
+      ${news.title ? `<p class="card-caption"><strong>${escapeHtml(news.title)}</strong></p>` : ""}
+      ${news.notes ? `<p class="card-caption">${escapeHtml(news.notes)}</p>` : ""}
+    </div>
+    <button class="button icon-button" id="dismiss-update-news" aria-label="Закрыть новости обновления">${icon("close")}</button>
+  </section>`;
+}
+
+function renderUpdateNotice(): string {
+  const update = state?.update;
+  if (!update?.version || !["available", "downloading", "downloaded", "installing"].includes(update.status)) return "";
+  const busy = update.status === "downloading" || update.status === "installing";
+  const label = update.status === "downloaded" ? "Установить и перезапустить"
+    : update.status === "downloading" ? `Загрузка ${update.progress ?? 0}%`
+    : update.status === "installing" ? "Установка…" : "Скачать";
+  return `<section class="card announcement">
+    <div class="announcement-copy"><h2 class="card-title">${escapeHtml(update.required ? `Требуется обновление до ${update.version}` : update.releaseTitle ?? `Доступна версия ${update.version}`)}</h2>${update.releaseNotes ? `<p class="card-caption">${escapeHtml(update.releaseNotes)}</p>` : ""}</div>
+    <button class="button primary compact" id="update-button" ${busy ? "disabled" : ""}>${label}</button>
+  </section>`;
 }
 
 function renderAnnouncements(): string {
@@ -961,7 +1016,14 @@ function renderSupportDialog(dialog: { creating: boolean; url: string | null }):
       <div class="support-link-row"><input class="support-link" id="support-link" type="text" readonly value="${escapeAttribute(dialog.url)}" /><button class="button" id="copy-support-link">${icon("check")} Скопировать</button></div>`
     : `<p class="support-dialog-text">Отчёт поможет быстрее разобраться с подключением. В него войдут версии приложения и системы, состояние подключения, выбранный сервер, настройки и последние записи журнала. IP-адреса, посещённые сайты и данные аккаунта в журнале скрыты.</p>
       <p class="support-dialog-text">Отчёт шифруется на этом компьютере, а ключ остаётся только в ссылке. Прочитать отчёт сможет тот, кому вы её отправите.</p>`;
-  const check = dialog.url ? "" : renderDiagnosis();
+  const subscription = state?.account?.subscriptions.find((item) => item.uuid === state?.selectedSubscriptionId);
+  const expired = subscription?.expireAt && Date.parse(subscription.expireAt) <= Date.now();
+  const full = subscription && subscription.devices.limit > 0 && subscription.devices.used >= subscription.devices.limit;
+  const shortcuts = dialog.url || (!expired && !full) ? "" : `<div class="toolbar">
+    ${full ? `<button class="button compact" id="diagnosis-devices">Освободить слот</button>` : ""}
+    ${expired && subscription?.actions.renew ? `<button class="button compact" id="diagnosis-renew">Продлить подписку</button>` : ""}
+  </div>`;
+  const check = dialog.url ? "" : renderDiagnosis() + shortcuts;
   const actions = dialog.url
     ? `<span class="dialog-spacer"></span><button class="button" id="close-support-dialog-footer">Закрыть</button><button class="button primary" id="open-support-chat">${icon("external")} Открыть чат поддержки</button>`
     : `<button class="button" id="support-without-report">${icon("external")} Написать без отчёта</button><span class="dialog-spacer"></span><button class="button primary" id="create-support-report" ${dialog.creating ? "disabled" : ""}>${dialog.creating ? `<span class="spinner"></span> Готовим отчёт…` : `${icon("support")} Создать отчёт`}</button>`;
@@ -974,7 +1036,7 @@ function renderDiagnosis(): string {
     ? `<p class="diagnosis-text"><span class="spinner small"></span> Проверяем сеть, VPN и популярные сервисы…</p>`
     : `<p class="diagnosis-text">${escapeHtml(result.text)}</p>${result.action && result.action !== "support" && result.actionLabel
       ? `<button class="button" id="diagnosis-action" data-diagnosis-action="${escapeAttribute(result.action)}">${escapeHtml(result.actionLabel)}</button>`
-      : ""}`;
+      : ""}${result.action === "retry" ? "" : `<button class="button compact" id="diagnosis-recheck">Проверить снова</button>`}`;
   return `<section class="diagnosis" aria-live="polite" aria-busy="${running}"><span class="diagnosis-icon">${icon("pulse")}</span><div class="diagnosis-body">${body}</div></section>`;
 }
 
@@ -991,7 +1053,8 @@ function statCard(iconName: IconName, value: string, name: string, duration = fa
 }
 
 function navButton(tab: AppTab, label: string, iconName: IconName): string {
-  return `<button class="nav-button ${activeTab === tab ? "active" : ""}" data-tab="${tab}" aria-current="${activeTab === tab ? "page" : "false"}" aria-keyshortcuts="Control+${["home", "servers", "stats", "profile"].indexOf(tab) + 1}">${icon(iconName)}<span>${label}</span></button>`;
+  const shortcut = tabKeyShortcut(tab);
+  return `<button class="nav-button ${activeTab === tab ? "active" : ""}" data-tab="${tab}" aria-current="${activeTab === tab ? "page" : "false"}"${shortcut ? ` aria-keyshortcuts="${shortcut}"` : ""}>${icon(iconName)}<span>${label}</span></button>`;
 }
 
 function bindCommonEvents(): void {
@@ -1005,7 +1068,10 @@ function bindCommonEvents(): void {
 }
 
 function bindPageEvents(): void {
-  document.getElementById("guest-open")?.addEventListener("click", openGuestScreen);
+  const advanced = document.querySelector<HTMLDetailsElement>("#advanced-settings");
+  listen(advanced, "toggle", () => { if (advanced) advancedSettingsOpen = advanced.open; });
+  listen(document.getElementById("dismiss-update-news"), "click", () => { updateNewsDismissed = true; render(); });
+  listen(document.getElementById("guest-open"), "click", openGuestScreen);
   listen(document.getElementById("power-button"), "click", () => run(() => state && (["connected", "connecting", "reconnecting"].includes(state.status) || (state.status === "error" && (state.settings.killSwitch || state.settings.preventDnsLeaks))) ? window.levik.disconnect() : window.levik.connect()));
   listen(document.getElementById("home-server-select"), "change", (event) => {
     const select = event.target as HTMLSelectElement;
@@ -1055,7 +1121,7 @@ function bindPageEvents(): void {
   document.querySelectorAll<HTMLElement>("[data-setting]").forEach((button) => listen(button, "click", () => {
     const currentState = state;
     if (!currentState) return;
-    const key = button.dataset.setting as "automaticServer" | "autoReconnect" | "autoConnectOnLaunch" | "killSwitch" | "useDoh" | "preventDnsLeaks" | "antiDpiEnabled" | "launchAtLogin" | "closeToTray" | "connectionTelemetry" | "syncSettings" | "sharePresence" | "sleepAtHome";
+    const key = button.dataset.setting as "automaticServer" | "autoReconnect" | "autoConnectOnLaunch" | "killSwitch" | "useDoh" | "autoInstallUpdates" | "preventDnsLeaks" | "antiDpiEnabled" | "launchAtLogin" | "closeToTray" | "connectionTelemetry" | "syncSettings" | "sharePresence" | "sleepAtHome";
     // Choosing in Settings also answers the first-run notice.
     const patch: Partial<AppSettings> = key === "connectionTelemetry"
       ? { connectionTelemetry: !currentState.settings.connectionTelemetry, telemetryNoticeShown: true }
@@ -1065,6 +1131,14 @@ function bindPageEvents(): void {
   listen(document.getElementById("telemetry-accept-button"), "click", () => void run(() => window.levik.updateSettings({ connectionTelemetry: true, telemetryNoticeShown: true })));
   listen(document.getElementById("telemetry-decline-button"), "click", () => void run(() => window.levik.updateSettings({ connectionTelemetry: false, telemetryNoticeShown: true })));
   listen(document.getElementById("telemetry-details-button"), "click", () => void run(() => window.levik.openExternal(TELEMETRY_DETAILS_URL)));
+  listen(document.getElementById("dns-server"), "change", (event) => {
+    const input = event.target as HTMLInputElement;
+    const dnsServer = input.value.trim();
+    void run(async () => {
+      try { await window.levik.updateSettings({ dnsServer }); }
+      finally { if (state) input.value = state.settings.dnsServer; }
+    });
+  });
   listen(document.getElementById("routing-mode"), "change", (event) => {
     const routingMode = (event.target as HTMLSelectElement).value as AppSettings["routingMode"];
     void run(() => window.levik.updateSettings({ routingMode }));
@@ -1155,6 +1229,10 @@ function bindPageEvents(): void {
     render();
     void runDiagnosis();
   });
+  listen(document.getElementById("home-diagnosis-button"), "click", () => { supportDialog = { creating: false, url: null }; render(); void runDiagnosis(); });
+  listen(document.getElementById("diagnosis-devices"), "click", () => void run(() => window.levik.openCabinet("/dashboard/devices")));
+  listen(document.getElementById("diagnosis-renew"), "click", () => void run(() => window.levik.openCabinet("/dashboard/subscriptions")));
+  listen(document.getElementById("diagnosis-recheck"), "click", () => void runDiagnosis());
   const diagnosisButton = document.getElementById("diagnosis-action");
   listen(diagnosisButton, "click", () => {
     const action = diagnosisButton?.dataset.diagnosisAction;
@@ -1344,7 +1422,7 @@ function applyServerFilter(): void {
 }
 
 function snapshotRenderKey(snapshot: AppSnapshot): string {
-  const { downloadBytes: _downloadBytes, uploadBytes: _uploadBytes, logs: _logs, drop, ...renderedState } = snapshot;
+  const { downloadBytes: _downloadBytes, uploadBytes: _uploadBytes, trafficHistory: _trafficHistory, logs: _logs, drop, ...renderedState } = snapshot;
   // Transfer progress changes many times a second: updateLiveData() writes it in place.
   const transfers = drop.transfers.map(({ doneBytes: _doneBytes, bytesPerSecond: _rate, ...rest }) => rest);
   return JSON.stringify({ ...renderedState, drop: { ...drop, transfers } });
@@ -1352,6 +1430,7 @@ function snapshotRenderKey(snapshot: AppSnapshot): string {
 
 function updateLiveData(): void {
   if (!state) return;
+  updateTrafficHistory(root, state.trafficHistory ?? [], formatBytes);
   document.querySelectorAll<HTMLElement>("[data-session-duration]").forEach((element) => {
     element.textContent = formatDuration(sessionSeconds());
   });
@@ -1405,7 +1484,7 @@ function statusTitle(status: AppSnapshot["status"]): string {
 }
 
 function routingTitle(mode: AppSettings["routingMode"]): string {
-  return ({ global: "Global", bypassRu: "Bypass RU", blockedOnly: "Anti-Block" })[mode];
+  return ({ global: "Весь трафик", bypassRu: "Сайты вне России", blockedOnly: "Выбранные сайты" })[mode];
 }
 
 function serverProtocol(server: TunnelServer): string {

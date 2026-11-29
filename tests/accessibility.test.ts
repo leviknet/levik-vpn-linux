@@ -37,7 +37,7 @@ describe("Dialog and list keyboard navigation", () => {
     let close = false;
     const keyboard = new KeyboardNavigation(root, () => { close = true; keyboard.beforeRender(); patchHtml(root, shell); keyboard.afterRender(); });
     patchHtml(root, shell); const trigger = root.querySelector("button")!; trigger.focus();
-    keyboard.beforeRender(); patchHtml(root, shell + '<section role="dialog"><button id="first">Close</button><button id="last">Save</button></section>'); keyboard.afterRender();
+    keyboard.beforeRender(); patchHtml(root, shell + '<section role="dialog" aria-modal="true"><button id="first">Close</button><button id="last">Save</button></section>'); keyboard.afterRender();
     expect(document.activeElement?.id).toBe("first"); expect(root.querySelector<HTMLElement>(".shell")!.inert).toBe(true);
     document.getElementById("first")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true }));
     expect(document.activeElement?.id).toBe("last");
@@ -51,5 +51,48 @@ describe("Dialog and list keyboard navigation", () => {
     patchHtml(root, '<div class="process-list"><button id="a">A</button><button hidden id="b">B</button><button id="c">C</button></div>');
     document.getElementById("a")!.focus(); document.getElementById("a")!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     expect(document.activeElement?.id).toBe("c");
+  });
+  it("applies Ctrl/Cmd shortcuts by tab name with a platform-only tab in the middle", () => {
+    new KeyboardNavigation(root, () => {});
+    patchHtml(root, '<nav class="nav"><button data-tab="home">Home</button><button data-tab="servers">Servers</button><button data-tab="game">Game</button><button data-tab="stats">Stats</button><button data-tab="profile">Profile</button></nav>');
+    const selected: string[] = [];
+    root.querySelectorAll<HTMLButtonElement>("button").forEach((button) => button.addEventListener("click", () => selected.push(button.dataset.tab ?? "")));
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "3", metaKey: true, bubbles: true }));
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "4", ctrlKey: true, bubbles: true }));
+    expect(selected).toEqual(["stats", "profile"]);
+    expect(document.activeElement?.textContent).toBe("Profile");
+  });
+  it("keeps a pending control focusable while blocking click activation", () => {
+    new KeyboardNavigation(root, () => {});
+    patchHtml(root, '<button disabled><span>Pending</span></button>');
+    const button = root.querySelector("button")!;
+    let activations = 0;
+    button.addEventListener("click", () => activations++);
+    button.focus();
+    button.querySelector("span")!.click();
+    expect(document.activeElement).toBe(button);
+    expect(activations).toBe(0);
+  });
+  it("closes only the top dialog and restores the focused control in the dialog below", () => {
+    const outer = '<section role="dialog" aria-modal="true" aria-labelledby="outer"><h2 id="outer">Outer</h2><button>First</button><button id="trigger">Approve</button></section>';
+    const inner = '<section role="alertdialog" aria-modal="true" aria-labelledby="inner"><h2 id="inner">Inner</h2><button>Close</button></section>';
+    const dismissals: (string | null)[] = [];
+    const keyboard = new KeyboardNavigation(root, (modal) => {
+      dismissals.push(modal.getAttribute("aria-labelledby"));
+      keyboard.beforeRender();
+      patchHtml(root, outer);
+      keyboard.afterRender();
+    });
+    patchHtml(root, outer);
+    keyboard.afterRender();
+    const trigger = document.getElementById("trigger")!;
+    trigger.focus();
+    keyboard.beforeRender();
+    patchHtml(root, outer + inner);
+    keyboard.afterRender();
+    expect(document.activeElement?.textContent).toBe("Close");
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(dismissals).toEqual(["inner"]);
+    expect(document.activeElement).toBe(trigger);
   });
 });

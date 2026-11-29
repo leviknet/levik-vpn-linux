@@ -1,4 +1,4 @@
-import { app } from "electron";
+import { app, dialog } from "electron";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createInterface } from "node:readline";
@@ -31,7 +31,20 @@ export class NetworkHelper extends EventEmitter<{ exit: [code: number | null]; l
     this.starting ??= this.launch().finally(() => { this.starting = null; });
     return this.starting;
   }
+  private explainedAuthorization = false;
+
   private async launch(): Promise<ChildProcessWithoutNullStreams> {
+    if (app.isPackaged && !this.explainedAuthorization) {
+      const answer = await dialog.showMessageBox({
+        type: "info",
+        message: "Разрешите настроить VPN",
+        detail: "Система попросит пароль администратора, чтобы настроить сетевое подключение и защитить трафик.",
+        buttons: ["Продолжить", "Отмена"],
+        cancelId: 1,
+      });
+      if (answer.response !== 0) throw new Error("Подключение отменено");
+      this.explainedAuthorization = true;
+    }
     let helper = app.isPackaged ? join(process.resourcesPath, "linux", "levik-network.py") : join(app.getAppPath(), "native", "levik-network.py");
     let assets = app.isPackaged ? join(process.resourcesPath, "xray") : join(app.getAppPath(), "vendor", "xray", "linux-x64");
     let trustTunnel = app.isPackaged ? join(process.resourcesPath, "trusttunnel", "sing-box")
@@ -66,7 +79,7 @@ export class NetworkHelper extends EventEmitter<{ exit: [code: number | null]; l
         else pending.reject(new Error(typeof message.error === "string" ? message.error : "Ошибка сетевого помощника"));
       } catch { this.failAll(new Error("Некорректный ответ сетевого помощника")); }
     });
-    child.on("error", () => this.failAll(new Error("Установите pkexec и polkit agent для авторизации VPN")));
+    child.on("error", () => this.failAll(new Error("Не удалось открыть системный запрос пароля. Проверьте, настроено ли подтверждение прав администратора в вашем Linux.")));
     child.on("exit", (code) => {
       removeStaged();
       if (this.child === child) this.child = null;
@@ -85,8 +98,8 @@ export const networkHelper = new NetworkHelper();
 
 export function helperExitMessage(code: number | null, startupError: string | null): string {
   // pkexec exits 126 when the dialog is dismissed and 127 when authorization fails.
-  if (code === 126) return "Авторизация отменена";
-  if (code === 127) return "Авторизация не получена: проверьте пароль администратора и polkit agent";
+  if (code === 126) return "Запрос прав администратора отменён";
+  if (code === 127) return "Система не выдала права администратора. Проверьте пароль и повторите подключение.";
   if (startupError) return `Сетевой помощник не запустился: ${startupError}`;
   return "Сетевой помощник завершён; Kill Switch сохраняет блокировку";
 }

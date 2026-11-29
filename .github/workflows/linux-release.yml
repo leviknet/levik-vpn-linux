@@ -30,7 +30,7 @@ jobs:
       - name: Install Linux build and network test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3 nftables iproute2 libcap2-bin libarchive-tools rpm
+          sudo apt-get install -y python3 nftables iproute2 libcap2-bin libarchive-tools openssl rpm dbus-x11 gnome-keyring xvfb xauth
       - run: npm ci
       - name: Set unique release version
         id: version
@@ -42,12 +42,16 @@ jobs:
       - run: npm run download:trusttunnel
       - run: npm run lint
       - run: npm run build
+      - name: Run unit tests and verify packages
+        run: npm test
       - name: Verify live Xray flow continuity and automatic controls
         run: node scripts/smoke-smart-auto-flows.mjs
       - name: Test real Linux TUN and nftables in an isolated network namespace
         run: |
-          sudo env PYTHONPATH=tests python3 -m unittest test_network_helper.LifetimeTests
+          sudo env PYTHONPATH=tests python3 -m unittest test_network_helper
           sudo unshare --net python3 scripts/linux-smoke.py
+      - name: Test native TUIC traffic in isolated network namespaces
+        run: sudo unshare --net python3 scripts/linux-tuic-smoke.py
       - run: npm run package:linux
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
@@ -64,6 +68,24 @@ jobs:
           cp "release/LevikVPN-Linux-${VERSION}-amd64.deb" release/LevikVPN-Linux-x64.deb
           cd release
           sha256sum *.AppImage *.deb latest-linux.yml > SHA256SUMS.txt
+      - name: Verify upgrade from the published AppImage without a production feed
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          fixture=$(mktemp -d "$RUNNER_TEMP/levik-appimage-upgrade.XXXXXX")
+          trap 'rm -rf "$fixture"' EXIT
+          baseline="$fixture/LevikVPN-Linux-1.0.201-x86_64.AppImage"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://github.com/leviknet/levik-vpn-linux/releases/download/v1.0.201/LevikVPN-Linux-1.0.201-x86_64.AppImage \
+            --output "$baseline"
+          sudo env PATH="$PATH" unshare --net --pid --fork --kill-child --mount-proc bash -euc '
+            ip link set lo up
+            user=$1
+            shift
+            exec sudo -u "$user" env PATH="$PATH" dbus-run-session -- xvfb-run -a node "$@"
+          ' bash "$(id -un)" "$PWD/scripts/smoke-appimage-upgrade.mjs" "$fixture" "$baseline" \
+            "$PWD/release/LevikVPN-Linux-${VERSION}-x86_64.AppImage" "$PWD/release/latest-linux.yml" "$VERSION"
       - uses: actions/upload-artifact@v7
         with:
           name: LevikVPN-Linux-${{ steps.version.outputs.version }}

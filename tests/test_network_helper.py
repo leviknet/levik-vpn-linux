@@ -13,6 +13,15 @@ spec = importlib.util.spec_from_file_location("helper", Path(__file__).parents[1
 helper = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helper)
 
+TEST_CA = (Path(__file__).parent / "fixtures/tuic-test-ca.txt").read_text()
+
+
+def tuic_endpoint():
+    return {"address": "192.0.2.5", "port": 10443, "uuid": "123e4567-e89b-42d3-a456-426614174000",
+            "password": "test-only-password", "serverName": "tuic.example.com", "alpn": ["h3"],
+            "congestionControl": "bbr", "udpRelayMode": "native", "caCertificatePem": TEST_CA}
+
+
 class NetworkTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -90,6 +99,45 @@ class NetworkTests(unittest.TestCase):
     def test_unknown_command_rejected(self):
         network = object.__new__(helper.Network)
         with self.assertRaises(ValueError): network.command({"command": "exec", "shell": "id"})
+
+    def test_tuic_builds_authenticated_local_hop_and_pinned_tls_egress(self):
+        endpoint = tuic_endpoint()
+        config = helper.tuic_config(endpoint, "eth0", 55125, "per-session-uuid")
+        self.assertEqual(config["inbounds"], [{"type": "vless", "listen": "127.0.0.1", "listen_port": 55125,
+                                             "users": [{"uuid": "per-session-uuid"}]}])
+        outbound = config["outbounds"][0]
+        self.assertEqual(outbound["type"], "tuic")
+        self.assertEqual(outbound["bind_interface"], "eth0")
+        self.assertEqual(outbound["tls"], {"enabled": True, "server_name": "tuic.example.com", "alpn": ["h3"], "certificate": [TEST_CA]})
+        self.assertEqual(config["route"]["final"], outbound["tag"])
+
+    def test_tuic_rejects_invalid_profiles_and_tunnel_interfaces(self):
+        invalid = [{"address": "127.0.0.1"}, {"address": "tuic.example.com"}, {"port": True},
+                   {"congestionControl": "invalid"}, {"alpn": ["h3", ""]}, {"serverName": "unqualified"},
+                   {"password": "short"}, {"insecure": True}, {"caCertificatePem": TEST_CA + TEST_CA},
+                   {"caCertificatePem": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"}]
+        for change in invalid:
+            with self.subTest(change=list(change)):
+                with self.assertRaises(ValueError): helper.tuic_config({**tuic_endpoint(), **change}, "eth0", 55125, "local")
+        for interface in ("lo", helper.TUN, None, "eth0;id"):
+            with self.subTest(interface=interface):
+                with self.assertRaisesRegex(ValueError, "Invalid TUIC network interface"):
+                    helper.tuic_config(tuic_endpoint(), interface, 55125, "local")
+
+    def test_rejects_multiple_sidecars_before_stopping_current_core(self):
+        network = self.network()
+        network.stop = Mock()
+        with self.assertRaisesRegex(ValueError, "Choose one tunnel protocol"):
+            network.command({"command": "start", "config": self.config(), "trustTunnel": {}, "tuic": {}})
+        network.stop.assert_not_called()
+
+    def test_missing_sidecar_preserves_protocol_specific_actionable_error(self):
+        network = self.network()
+        network.stop = Mock()
+        with self.assertRaisesRegex(ValueError, "TUIC component missing"):
+            network.command({"command": "start", "config": self.config(), "tuic": tuic_endpoint()})
+        with self.assertRaisesRegex(ValueError, "TrustTunnel component missing"):
+            network.command({"command": "start", "config": self.config(), "trustTunnel": {}})
 
     @patch.object(helper.shutil, "which", return_value="/usr/bin/resolvectl")
     @patch.object(helper, "run", return_value=Mock(returncode=0))

@@ -1,7 +1,7 @@
 import { type ExternalPool } from "./externalPool";
 import { parseServiceRoutePolicy, type ServiceRoutePolicy } from "./serviceRoutes";
 import { isIPv4 } from "node:net";
-import { createDecipheriv, createHash } from "node:crypto";
+import { createDecipheriv, createHash, X509Certificate } from "node:crypto";
 import type { TunnelProfileEnvelope } from "../api/models";
 import { decodeBase64Url } from "../../shared/base64";
 import type { TunnelServer } from "../../shared/contracts";
@@ -110,8 +110,40 @@ function parseSource(source: string): TunnelServer[] {
     if (line.startsWith("trojan://")) return [parseTrojan(line, index)];
     if (line.startsWith("hysteria2://") || line.startsWith("hy2://")) return [parseHysteria2(line, index)];
     if (line.startsWith("levik-trusttunnel://")) return parseTrustTunnel(line, index);
+    if (line.startsWith("tuic://")) return parseTuic(line, index);
     return [];
   });
+}
+
+const DNS_NAME_PATTERN = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+export function parseTuic(value: string, index: number): TunnelServer[] {
+  if (value.length > 12_288) return [];
+  try {
+    const url = new URL(value);
+    const uuid = decodeURIComponent(url.username).toLowerCase();
+    const password = decodeURIComponent(url.password);
+    const address = url.hostname;
+    const port = Number(url.port || "443");
+    const serverName = (url.searchParams.get("sni") || "").toLowerCase();
+    const congestionControl = url.searchParams.get("congestion_control") || "bbr";
+    const udpRelayMode = url.searchParams.get("udp_relay_mode") || "native";
+    const alpn = (url.searchParams.get("alpn") || "h3").split(",");
+    const ca = url.searchParams.get("levik_ca");
+    if (url.protocol !== "tuic:" || url.pathname || !isIPv4(address) || /^(0|127)\./.test(address)
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uuid)
+      || !/^[A-Za-z0-9_-]{16,128}$/.test(password) || !Number.isInteger(port) || port < 1 || port > 65535
+      || !DNS_NAME_PATTERN.test(serverName) || (congestionControl !== "bbr" && congestionControl !== "cubic" && congestionControl !== "new_reno")
+      || (udpRelayMode !== "native" && udpRelayMode !== "quic") || alpn.length > 4 || alpn.some((item) => !/^[a-z0-9./-]{1,32}$/i.test(item))
+      || !ca || ca.length > 8_192 || !/^[A-Za-z0-9_-]+$/.test(ca)) return [];
+    const certificate = new X509Certificate(Buffer.from(ca, "base64url"));
+    const caCertificatePem = certificate.toString();
+    if (!certificate.ca || caCertificatePem.length > 8_192) return [];
+    const server = createServer({ protocol: "tuic", settings: { address, port } }, url.hash, address, index);
+    return [{ ...server, tuic: { address, port, uuid, password, serverName, alpn, congestionControl, udpRelayMode, caCertificatePem } }];
+  } catch {
+    return [];
+  }
 }
 
 export function parseTrustTunnel(value: string, index: number): TunnelServer[] {
@@ -123,15 +155,14 @@ export function parseTrustTunnel(value: string, index: number): TunnelServer[] {
     const sourceHost = url.searchParams.get("sourceHost");
     const sourcePort = url.searchParams.get("sourcePort");
     const hasAnchor = sourceHost !== null || sourcePort !== null;
-    const dnsName = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
     const anchorPort = Number(sourcePort);
     const port = Number(url.port);
     if (url.protocol !== "levik-trusttunnel:" || url.pathname || !isIPv4(url.hostname) ||
         !Number.isInteger(port) || port < 1 || port > 65535 ||
         !/^[a-f0-9]{32}$/.test(url.username) || !/^[A-Za-z0-9_-]{43}$/.test(url.password) ||
         (mode !== "h2" && mode !== "h3") || !serverName ||
-        !dnsName.test(serverName) || [...url.searchParams].length !== (hasAnchor ? 4 : 2) ||
-        (hasAnchor && (!sourceHost || (!isIPv4(sourceHost) && !dnsName.test(sourceHost))
+        !DNS_NAME_PATTERN.test(serverName) || [...url.searchParams].length !== (hasAnchor ? 4 : 2) ||
+        (hasAnchor && (!sourceHost || (!isIPv4(sourceHost) && !DNS_NAME_PATTERN.test(sourceHost))
           || !sourcePort || !/^\d{1,5}$/.test(sourcePort) || anchorPort < 1 || anchorPort > 65535))) return [];
     const server = createServer({
       protocol: `trusttunnel-${mode}`, settings: { address: url.hostname, port },

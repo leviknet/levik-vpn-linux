@@ -1,3 +1,4 @@
+import { isIPv4 } from "node:net";
 import { GuestConnection } from "./vpn/guestConnection";
 import { guestInterface, parseGuestInvitation } from "./vpn/guestSession";
 import { ServiceRouteState } from "./vpn/serviceRouteState";
@@ -69,6 +70,7 @@ import type { LiveAutoUpdate } from "./vpn/smartAutoLiveRuntime";
 import { DnsLeakProtection } from "./linux/dnsLeakProtection";
 import { LinuxKillSwitch } from "./linux/killSwitch";
 import { AppUpdater } from "./update/appUpdater";
+import { releaseInstallId } from "./update/releaseControl";
 import { setAutostart } from "./linux/autostart";
 import { networkHelper } from "./linux/networkHelper";
 import { normalizeProcessSelection } from "../shared/processes";
@@ -81,6 +83,8 @@ import type { AttemptCause, AttemptStage, EndBy, PowerState, SessionSettings, Se
 import { cabinetFallbackUrl, isAllowedExternalUrl, isHandoffUrl } from "./platform/links";
 import { normalizeActivationCode, normalizePairingCode, parseDevicePairing, parseDevicePairingStatus } from "./platform/devicePairing";
 import { serviceEndpoints, ServiceEndpointsStore, websiteHosts } from "./platform/serviceEndpoints";
+import { RoutingAssetsStore } from "../desktop-core/main/platform/routingAssets";
+import { TrafficHistory } from "../desktop-core/main/platform/trafficHistory";
 import { createRoadKey, HomeRoadExit, isHomeRoadServer, parseRoadExit, roadKeyFrom, type RoadKey } from "./platform/homeRoad";
 import { findLinuxOutboundInterface } from "./linux/outboundInterface";
 import { DEFAULT_API_ORIGIN } from "./api/apiEndpoints";
@@ -92,6 +96,9 @@ import type { AppNotice } from "./platform/notices";
 import {
   flagEnabled,
   currentAdvice,
+  currentDisabledProtocols,
+  currentXhttpMuxHosts,
+  type OperatorProtocolRestrictions,
   mergeFetched,
   RemoteConfigClient,
   RemoteConfigStore,
@@ -107,7 +114,7 @@ import {
   mergeLiveLoad,
   type LiveLoad,
 } from "./platform/liveLoad";
-import {
+import { dnsProviderFor,
   parsePending,
   parseSettingsDocument,
   portableSettings,
@@ -169,6 +176,7 @@ const FULL_NODE_RECHECK_MS = 2 * 60_000;
 /** Smart Auto waits for the routes to settle before its download. */
 const TRAFFIC_CHECK_DELAY_MS = 1_500;
 /** A new automatic session measures again when the last direct pings are older than this. */
+const PROTOCOL_RESTRICTED_MESSAGE = "Этот протокол временно недоступен в текущей сети. Выберите другой сервер.";
 const LATENCY_FRESH_MS = 2 * 60_000;
 /** An automatic connection that does not carry traffic tries at most this many servers in all. */
 const MAX_AUTOMATIC_CONNECT_SERVERS = 3;
@@ -194,6 +202,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   autoReconnect: true,
   killSwitch: true,
   useDoh: true,
+  autoInstallUpdates: false,
   dnsServer: "1.1.1.1",
   theme: "system",
   launchAtLogin: false,
@@ -258,6 +267,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
   private homeRoadChain: Promise<void> = Promise.resolve();
   private lastHomeRoadAt = 0;
   private readonly updater: AppUpdater | null;
+  private announcedUpdateVersion: string | null = null;
   private identity!: DeviceIdentity;
   private api!: MobileApiClient;
   private accessToken: string | null = null;
@@ -270,7 +280,10 @@ export class AppController extends EventEmitter<AppControllerEvents> {
   private loginGeneration = 0;
   private reconnectAttempts = 0;
   private lastConfig: Record<string, unknown> | null = null;
+  private manualSelection = 0;
+  private readonly installedMainSources = new WeakMap<Record<string, unknown>, ReadonlyMap<string, string>>();
   private lastTrustTunnel: TunnelServer["trustTunnel"];
+  private lastTuic: TunnelServer["tuic"];
   private connectionGeneration = 0;
   private tunnelOperation: Promise<void> = Promise.resolve();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -312,7 +325,14 @@ export class AppController extends EventEmitter<AppControllerEvents> {
   private readonly remoteConfig = new RemoteConfigClient("linux", app.getVersion());
   private readonly remoteConfigStore = new RemoteConfigStore(join(app.getPath("userData"), "remote-config.json"));
   private readonly endpointsStore = new ServiceEndpointsStore(join(app.getPath("userData"), "service-endpoints.json"));
+  private readonly routingAssets = new RoutingAssetsStore(join(app.getPath("userData"), "routing-assets.json"));
+  private readonly trafficHistory = new TrafficHistory(join(app.getPath("userData"), "traffic-history.json"));
   private remoteStored: StoredRemoteConfig | null = null;
+  private operatorProtocolRestrictions: OperatorProtocolRestrictions | null = null;
+  private readonly tunnelProtocols = new WeakMap<Record<string, unknown>, ReadonlySet<string>>();
+  private protocolSwitching = false;
+  private pauseTimer: ReturnType<typeof setTimeout> | null = null;
+  private pauseDisconnect: Promise<void> | null = null;
   /** Node load, full nodes and quality, docs/app-platform.md "Node load". */
   private readonly liveLoadClient = new LiveLoadClient("linux", app.getVersion());
   private liveLoad: LiveLoad | null = null;
@@ -401,14 +421,17 @@ export class AppController extends EventEmitter<AppControllerEvents> {
   constructor() {
     super();
     this.xray.serviceRoutes.configureSmartAuto({
-      controls: () => Object.fromEntries(this.state.servers.map((server) => {
-        const now = Date.now(), resource = this.routeResource(server, now);
-        const exit = this.profile?.serviceRoutes ? serviceExitForServer(this.profile.serviceRoutes, server) : null;
-        return [server.id, { eligible: !isHomeRoadServer(server.name) && (!exit || exit.state === "enabled")
-          && !maintenanceFor(this.maintenanceWindows(), nodeIdForServer(server), now),
-          state: resource?.state ?? "unknown", resourceHeadroom: resource?.resourceHeadroom ?? null,
-          ...(resource?.id ? { routeId: resource.id } : {}) }];
-      })),
+      controls: () => {
+        const disabled = this.disabledProtocols();
+        return Object.fromEntries(this.state.servers.map((server) => {
+          const now = Date.now(), resource = this.routeResource(server, now);
+          const exit = this.profile?.serviceRoutes ? serviceExitForServer(this.profile.serviceRoutes, server) : null;
+          return [server.id, { eligible: !disabled.has(protocolOf(server)) && !isHomeRoadServer(server.name) && (!exit || exit.state === "enabled")
+            && !maintenanceFor(this.maintenanceWindows(), nodeIdForServer(server), now),
+            state: resource?.state ?? "unknown", resourceHeadroom: resource?.resourceHeadroom ?? null,
+            ...(resource?.id ? { routeId: resource.id } : {}) }];
+        }));
+      },
       canTransfer: () => this.state.settings.automaticServer && this.state.status === "connected",
       networkKey: () => this.protocolHistory.networkKey(),
       report: (update) => this.smartAutoLiveChanged(update),
@@ -418,8 +441,12 @@ export class AppController extends EventEmitter<AppControllerEvents> {
       this.patch({ homeRoad: this.homeRoadSnapshot() });
     });
     try {
-      this.updater = new AppUpdater();
+      this.updater = new AppUpdater(() => releaseInstallId(this.identity.deviceId()));
       this.updater.on("changed", (update) => this.patch({ update }));
+      this.updater.on("available", (version) => {
+        if (this.state.settings.autoInstallUpdates) this.preloadUpdate();
+        else this.announceUpdate(version);
+      });
     } catch (error) {
       this.updater = null;
       this.state.update = { status: "error", version: null, progress: null, message: `Модуль обновлений недоступен: ${messageOf(error)}` };
@@ -432,7 +459,8 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     await this.killSwitch.cleanupLegacyConfig(app.getPath("userData"));
     this.identity = await this.loadIdentity();
     // Signed hosts from the last run first, so a blocked domain is not even tried.
-    await this.endpointsStore.load();
+    await Promise.all([this.endpointsStore.load(), this.routingAssets.load(), this.trafficHistory.load().catch(() => {})]);
+    this.patch({ trafficHistory: this.trafficHistory.history() });
     this.api = new MobileApiClient(
       process.env.LEVIK_API_ORIGIN ?? DEFAULT_API_ORIGIN,
       new RequestSigner(this.identity),
@@ -468,6 +496,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     this.accessToken = await this.loadString("access_token");
     this.state.sessionAvailable = this.accessToken !== null;
     this.state.settings = await this.loadSettings();
+    await this.loadUpdateNews();
     await this.loadSyncState();
     await this.notices.load();
     this.remoteStored = await this.remoteConfigStore.load();
@@ -504,33 +533,45 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     void this.reconcileFavorites();
     // Before any tunnel: protocol advice describes the user's own operator.
     void this.refreshRemoteConfig();
-    void this.endpointsStore.refresh();
+    void this.endpointsStore.refresh().then(() => this.routingAssets.refresh());
     this.backgroundTimer = setInterval(() => void this.backgroundTick(), BACKGROUND_TICK_MS);
     this.homeTimer = setInterval(() => this.checkHomeSoon(), HOME_TICK_MS);
     this.maintenanceTimer = setInterval(() => void this.checkMaintenance(), MAINTENANCE_CHECK_MS);
     this.presenceKeepalive = setInterval(() => this.reportPresenceSoon(), PRESENCE_REFRESH_MS);
     this.startLiveEvents();
-    if (this.accessToken) {
+    const refreshStartupAccount = async (showBusy: boolean): Promise<void> => {
+      if (!this.accessToken) return;
       try {
-        await this.refreshAccount();
+        await this.refreshAccount(showBusy);
       } catch (error) {
         this.addLog(`Синхронизация аккаунта: ${messageOf(error)}`);
       }
       this.refreshHomeRoadSoon();
-    }
-    if (this.profile) {
-      if (this.state.settings.autoConnectOnLaunch) {
-        try {
-          await this.pingServers();
-          await this.connect("auto_connect");
-        } catch (error) {
-          this.addLog(`Автоподключение: ${messageOf(error)}`);
-        }
-      } else {
-        void this.pingServers();
-      }
+    };
+    const hasCachedProfile = this.hasReusableProfile();
+    if (!hasCachedProfile) await refreshStartupAccount(true);
+    if (this.profile && this.state.settings.autoConnectOnLaunch) {
+      void this.connect("auto_connect").catch((error: unknown) => {
+        this.addLog(`Автоподключение: ${messageOf(error)}`);
+      }).finally(() => {
+        if (hasCachedProfile) void refreshStartupAccount(false);
+      });
+    } else {
+      if (hasCachedProfile) void refreshStartupAccount(false);
+      if (this.profile) void this.pingServers();
     }
     void this.updater?.check(true);
+    this.updater?.startPeriodicChecks();
+  }
+
+  private announceUpdate(version: string): void {
+    if (this.announcedUpdateVersion === version) return;
+    this.announcedUpdateVersion = version;
+    this.emit("notify", {
+      title: `Доступна новая версия Levik VPN ${version}`,
+      body: "Откройте приложение, чтобы скачать и установить обновление.",
+      tab: "home",
+    });
   }
 
   snapshot(): AppSnapshot {
@@ -538,6 +579,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     // Renderer only needs the protocol label, never server credentials.
     for (const server of snapshot.servers) {
       delete server.trustTunnel;
+      delete server.tuic;
       server.outbound = { protocol: server.outbound.protocol };
     }
     return snapshot;
@@ -645,11 +687,13 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     await this.clearLocalSession(null);
   }
 
-  async refreshAccount(): Promise<void> {
+  async refreshAccount(showBusy = true): Promise<void> {
     if (this.guestConnection.active) return;
-    this.patch({ busy: true });
+    const token = this.accessToken;
+    if (showBusy) this.patch({ busy: true });
     try {
       const response = await this.withSession((token) => this.api.account(token));
+      if (this.guestConnection.active || this.accessToken !== token) return;
       const account = mapAccount(response);
       const preferred = this.state.selectedSubscriptionId;
       const subscriptionId = account.subscriptions.some((item) => item.uuid === preferred)
@@ -657,13 +701,17 @@ export class AppController extends EventEmitter<AppControllerEvents> {
         : account.subscriptions.find((item) => item.status.toLowerCase() === "active")?.uuid
           ?? account.subscriptions[0]?.uuid
           ?? null;
+      if (!showBusy && ["connecting", "reconnecting", "disconnecting"].includes(this.state.status)) {
+        this.patch({ account });
+        return;
+      }
       this.patch({ account, selectedSubscriptionId: subscriptionId });
       this.lastAccountCheckAt = Date.now();
       void this.syncSettingsNow();
       void this.checkExpiry();
-      if (subscriptionId) await this.loadTunnelProfile(subscriptionId);
+      if (subscriptionId) await this.loadTunnelProfile(subscriptionId, !showBusy);
     } finally {
-      this.patch({ busy: false });
+      if (showBusy && !this.guestConnection.active) this.patch({ busy: false });
     }
   }
 
@@ -690,9 +738,10 @@ export class AppController extends EventEmitter<AppControllerEvents> {
 
   async selectServer(serverId: string): Promise<void> {
     if (this.guestConnection.active) throw new Error("Сначала завершите гостевой режим.");
-    if (this.routeProbeAbort) this.cancelRouteProbes();
     const server = this.state.servers.find((item) => item.id === serverId);
     if (!server) throw new Error("Сервер не найден");
+    this.assertProtocolAllowed(server);
+    if (this.routeProbeAbort) this.cancelRouteProbes();
     if (!this.climbingLadder) this.smartLadder.reset();
     const reconnect = this.connectionRequested();
     const generation = this.connectionGeneration + (reconnect ? 1 : 0);
@@ -708,18 +757,60 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     }
   }
 
-  /** The user picked a server in the list: Smart Auto stops choosing for them. */
+  /** Keep the live core and confirmed exit until the requested route is ready. */
   async chooseServer(serverId: string): Promise<void> {
-    if (!this.state.servers.some((item) => item.id === serverId)) throw new Error("Сервер не найден");
-    if (this.state.settings.automaticServer) await this.updateSettings({ automaticServer: false });
-    await this.selectServer(serverId);
+    await this.chooseManualServer(serverId, ++this.manualSelection);
   }
 
-  /** The user picked a country: its best server, chosen by hand from then on. */
   async chooseCountry(countryCode: string): Promise<void> {
-    if (!countryServers(this.state.servers, countryCode).length) throw new Error("Страна не найдена");
+    const servers = countryServers(this.state.servers, countryCode);
+    if (!servers.length) throw new Error("Страна не найдена");
+    const intent = ++this.manualSelection;
+    const selected = servers.find((server) => server.id === this.state.selectedServerId && !this.isProtocolDisabled(server));
+    if (!selected && servers.some((server) => this.state.serverLatencies[server.id] === undefined)) await this.pingServers();
+    const best = selected ?? this.bestServer(countryServers(this.state.servers, countryCode));
+    if (best && intent === this.manualSelection) await this.chooseManualServer(best.id, intent);
+  }
+
+  private async chooseManualServer(serverId: string, intent: number): Promise<void> {
+    if (this.guestConnection.active) throw new Error("Сначала завершите гостевой режим.");
+    const server = this.state.servers.find((candidate) => candidate.id === serverId);
+    if (!server) throw new Error("Сервер не найден");
+    this.assertProtocolAllowed(server);
     if (this.state.settings.automaticServer) await this.updateSettings({ automaticServer: false });
-    await this.selectCountry(countryCode);
+    if (intent !== this.manualSelection || this.state.settings.automaticServer) return;
+    const routes = this.xray.serviceRoutes;
+    const config = this.lastConfig;
+    const connected = this.state.status === "connected" && this.xray.isRunning();
+    const installed = config && this.installedMainSources.get(config)?.get(serverId) === mainServerSourceKey(server);
+    if (serverId === this.state.selectedServerId && (!connected || routes?.mainServerId === serverId)
+      && routes?.mainSelectionCertain !== false) return;
+    if (!connected || !installed || !routes?.canSelectMain?.(serverId) || server.tuic || server.trustTunnel || isHomeRoadServer(server.name)) {
+      await this.selectServer(serverId);
+      return;
+    }
+    const connection = this.connectionGeneration;
+    if (!this.climbingLadder) this.smartLadder.reset();
+    this.patch({ statusDetail: `Проверяем ${server.name}. Текущее подключение продолжает работать.` });
+    const result = await routes.selectMain(serverId);
+    if (intent !== this.manualSelection || connection !== this.connectionGeneration || this.lastConfig !== config
+      || this.state.status !== "connected" || !this.xray.isRunning()) return;
+    if (result.status === "applied") {
+      rememberAutomaticMain(config, result.serverId, false);
+      this.state.selectedServerId = result.serverId;
+      this.patch({ statusDetail: this.serviceConnectionDetail(server) });
+      await this.secureStore.put("selected_server", Buffer.from(result.serverId)).catch(() => {
+        this.addLog("Маршрут переключён, но сохранить выбор не удалось");
+      });
+      return;
+    }
+    const current = this.activeMainServer() ?? this.selectedServer();
+    const uncertain = result.status === "uncertain" || routes.mainSelectionCertain === false;
+    this.patch({ statusDetail: uncertain ? "VPN работает, но текущий маршрут не подтверждён."
+      : current ? this.serviceConnectionDetail(current) : null });
+    if (result.status !== "cancelled") throw new Error(uncertain
+      ? "Не удалось подтвердить маршрут. Переподключитесь или повторите выбор."
+      : "Не удалось сменить сервер. Предыдущее подключение сохранено.");
   }
 
   /**
@@ -727,6 +818,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
    * Smart Auto picks the server now and on every connection.
    */
   async selectAutomatic(): Promise<void> {
+    this.manualSelection++;
     if (!this.state.settings.automaticServer) await this.updateSettings({ automaticServer: true });
     if (this.xray.isRunning() && this.xray.serviceRoutes?.automaticAvailable) {
       await this.refreshLiveLoad(15_000);
@@ -758,10 +850,12 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     }
     const invitation = parseGuestInvitation(raw);
     guestInterface(invitation.host);
+    this.clearPause();
     this.cancelLogin();
     this.cancelRouteProbes();
     this.cancelTunnelRecovery();
     this.lastConfig = null;
+    this.lastTuic = undefined;
     this.lastTrustTunnel = undefined;
 
     this.trafficCheck = null;
@@ -773,13 +867,26 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     if (!this.guestConnection.active) return;
     await this.guestConnection.disconnect();
     this.lastConfig = null;
+    this.lastTuic = undefined;
     this.lastTrustTunnel = undefined;
 
     this.resetTrafficStats();
     if (restoreServices && this.accessToken) this.refreshHomeRoadSoon();
   }
 
+  private hasReusableProfile(): boolean {
+    const profile = this.profile;
+    return profile !== null && profile.subscriptionId === this.state.selectedSubscriptionId
+      && (!profile.subscriptionExpiresAt || Date.parse(profile.subscriptionExpiresAt) > Date.now());
+  }
+
   async connect(trigger: SessionTrigger = "user"): Promise<void> {
+    if (this.state.pauseUntil || this.pauseDisconnect) {
+      if (trigger !== "user") return;
+      const disconnecting = this.pauseDisconnect;
+      this.clearPause();
+      await disconnecting;
+    }
     if (this.guestConnection.active) { if (trigger === "user") await this.guestConnection.retry(); return; }
     if (this.xray.isRunning() || this.state.status === "connecting") return;
     const intent = ++this.connectionIntent;
@@ -788,33 +895,35 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     const generation = this.connectionGeneration;
     // Profile refresh can expire the session and call disconnect(), so perform
     // it outside the serialized process lifecycle to avoid waiting on ourselves.
-    if (!this.profile) {
+    const cached = this.hasReusableProfile();
+    // Profile refresh can invalidate the session. Keep it outside the serialized core lifecycle.
+    if (!cached) {
       const subscriptionId = this.state.selectedSubscriptionId;
       if (!subscriptionId) throw new Error("Выберите активную подписку");
       await this.loadTunnelProfile(subscriptionId);
+      if (intent !== this.connectionIntent || this.guestConnection.active) return;
+      if (!this.hasReusableProfile()) throw new Error("Нет действующего профиля VPN");
     }
-    // A new automatic session: fresh load (1.5 s at most) and pings, then the best
-    // server by them. A server switch inside a session keeps the server it was given.
     if (!this.state.settings.automaticServer && this.state.selectedServerId === EXTERNAL_AUTO_ID && !await this.selectExternalRoute()) return;
     const newAutomaticSession = this.state.settings.automaticServer && !this.telemetry.active;
-    const stalePings = !hasMeasuredLatency(this.state.serverLatencies)
-      || (newAutomaticSession && Date.now() - this.latenciesMeasuredAt > LATENCY_FRESH_MS);
-    if (this.state.settings.automaticServer && (newAutomaticSession || stalePings)) {
+    const stalePings = !hasMeasuredLatency(this.state.serverLatencies) || Date.now() - this.latenciesMeasuredAt > LATENCY_FRESH_MS;
+    // Warm connections use existing measurements; a running core can recheck its routes itself.
+    if (!cached && this.state.settings.automaticServer && (newAutomaticSession || stalePings)) {
       await Promise.all([
         newAutomaticSession ? this.refreshLiveLoad(15_000) : Promise.resolve(),
         stalePings ? this.pingServers() : Promise.resolve(),
       ]);
     }
     if (intent !== this.connectionIntent) return;
-    if (newAutomaticSession) {
-      if (!await this.refreshRouteMeasurements()) return;
+    const selected = this.selectedServer();
+    if (newAutomaticSession || this.state.settings.automaticServer && selected && this.isProtocolDisabled(selected)) {
+      if (newAutomaticSession && !cached && !await this.refreshRouteMeasurements()) return;
       await this.followBestServer(this.state.servers);
     }
     if (intent !== this.connectionIntent) return;
     if (!this.telemetry.active) {
-      // Before Kill Switch: the operator is only visible outside the tunnel.
-      await this.telemetry.prepareNetwork();
-      if (intent !== this.connectionIntent) return;
+      // Ask for the network before Kill Switch changes the route. A late answer can label this session.
+      void this.telemetry.prepareNetwork();
       this.telemetry.begin(trigger, sessionSettings(this.state.settings));
       this.nextAttemptCause = "initial";
     }
@@ -837,9 +946,9 @@ export class AppController extends EventEmitter<AppControllerEvents> {
       if (this.state.settings.killSwitch) await this.killSwitch.enable();
       if (this.state.settings.preventDnsLeaks) await this.dnsLeakProtection.enable();
       progress.reach("profile", "config_invalid");
-      await this.refreshServiceRoutePolicy(server);
-      const config = buildXrayConfig(this.serviceProfileFor(server), server, this.state.settings);
+      const config = this.buildAllowedTunnelConfig(this.serviceProfileFor(server), server);
       this.lastConfig = config;
+      this.lastTuic = server.tuic;
       this.lastTrustTunnel = server.trustTunnel;
       progress.reach("core", "core_start_failed");
       await this.startXray(config, generation);
@@ -849,6 +958,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
       verifyFailed = !healthy;
       if (!healthy) throw new Error("VPN-сервер не передаёт трафик. Выберите другой сервер или повторите подключение.");
       this.assertCurrentConnection(generation);
+      this.assertTunnelProtocols(config);
       this.tunnelHealthFailures = 0;
       this.failedServerIds.clear();
       this.reconnectAttempts = 0;
@@ -860,6 +970,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
       this.recordConnected();
     } catch (error) {
       this.lastConfig = null;
+      this.lastTuic = undefined;
       this.lastTrustTunnel = undefined;
       let failure: unknown = error;
       let next: TunnelServer | null = null;
@@ -913,7 +1024,45 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     return next;
   }
 
+  async pauseVpn(minutes: 15 | 60): Promise<void> {
+    if (this.guestConnection.active || this.state.status !== "connected" || this.state.pauseUntil) {
+      throw new Error("Пауза доступна для активного VPN-подключения.");
+    }
+    const until = Date.now() + minutes * 60_000;
+    this.patch({ pauseUntil: until });
+    this.cancelRouteProbes();
+    this.smartLadder.reset();
+    const disconnecting = this.stopConnection("user", "pause");
+    this.pauseDisconnect = disconnecting;
+    try {
+      await disconnecting;
+    } catch (error) {
+      if (this.state.pauseUntil === until) this.clearPause();
+      throw error;
+    } finally {
+      if (this.pauseDisconnect === disconnecting) this.pauseDisconnect = null;
+    }
+    if (this.state.pauseUntil !== until) return;
+    this.pauseTimer = setTimeout(() => {
+      if (this.state.pauseUntil !== until) return;
+      this.clearPause();
+      void this.connect("auto_connect").catch((error: unknown) => {
+        const message = messageOf(error);
+        this.addLog(`Подключение после паузы: ${message}`);
+        if (this.state.status === "disconnected") this.patch({ status: "error", statusDetail: message });
+      });
+    }, Math.max(0, until - Date.now()));
+    this.pauseTimer.unref();
+  }
+
+  private clearPause(): void {
+    if (this.pauseTimer) clearTimeout(this.pauseTimer);
+    this.pauseTimer = null;
+    if (this.state.pauseUntil) this.patch({ pauseUntil: null });
+  }
+
   disconnect(): Promise<void> {
+    this.clearPause();
     if (this.guestConnection.active) return this.disconnectGuest();
     this.cancelRouteProbes();
     this.smartLadder.reset();
@@ -934,6 +1083,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     void this.telemetry.finish(by, code);
     this.cancelTunnelRecovery();
     this.lastConfig = null;
+    this.lastTuic = undefined;
     this.lastTrustTunnel = undefined;
     this.patch({ status: "disconnecting", statusDetail: "Отключение…" });
     return this.runTunnelOperation(async () => {
@@ -977,6 +1127,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
       if (installed) rememberAutomaticMain(this.lastConfig, installed, next.automaticServer);
     }
     await this.secureStore.put("settings", Buffer.from(JSON.stringify(serializeSettings(next))));
+    if (next.autoInstallUpdates && !previous.autoInstallUpdates) this.preloadUpdate();
     this.applyLoginItemSettings();
     this.emitChanged();
     if (origin === "user") await this.recordSyncedChanges(previous, next);
@@ -997,6 +1148,8 @@ export class AppController extends EventEmitter<AppControllerEvents> {
   }
 
   async shutdown(reason: "quit" | "app_update" = "quit"): Promise<void> {
+    this.clearPause();
+    await this.pauseDisconnect?.catch(() => {});
     if (this.guestConnection.active) await this.disconnectGuest(false);
     this.cancelRouteProbes();
     if (this.serviceRoutesRetry) clearTimeout(this.serviceRoutesRetry);
@@ -1022,6 +1175,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     networkHelper.close();
     await saved;
     this.telemetry.dispose();
+    await this.trafficHistory.flush().catch(() => {});
     await this.diskLog?.flush();
   }
 
@@ -1033,7 +1187,9 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     if (this.tunnelCapturesPings()) return this.refreshLiveLoad();
     const servers = [...this.state.servers];
     this.pingPromise = (async () => {
-      const [latencies] = await Promise.all([measureServerLatencies(servers), this.refreshLiveLoad()]);
+      const disabled = this.disabledProtocols();
+      const allowed = servers.filter((server) => !disabled.has(protocolOf(server)));
+      const [latencies] = await Promise.all([measureServerLatencies(allowed), this.refreshLiveLoad()]);
       if (!sameServers(servers, this.state.servers) || this.tunnelCapturesPings()) return;
       this.latenciesMeasuredAt = Date.now();
       this.endpointLatencies = latencies;
@@ -1138,8 +1294,37 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     return this.updater.download();
   }
 
+  private preloadUpdate(): void {
+    if (this.updater?.snapshot().status !== "available") return;
+    void this.updater.download().catch(() => {});
+  }
+
+  hasUpdateReadyOnQuit(): boolean {
+    return this.state.settings.autoInstallUpdates === true && this.updater?.snapshot().status === "downloaded";
+  }
+
+  private async loadUpdateNews(): Promise<void> {
+    try {
+      const raw = await this.loadString("update_news");
+      if (!raw) return;
+      const value: unknown = JSON.parse(raw);
+      if (!value || typeof value !== "object" || !("version" in value) || value.version !== app.getVersion()) return;
+      const title = "title" in value && typeof value.title === "string" ? value.title.slice(0, 256) : null;
+      const notes = "notes" in value && typeof value.notes === "string" ? value.notes.slice(0, 4_096) : null;
+      this.state.updateNews = { version: value.version, title, notes };
+      await this.secureStore.remove("update_news");
+    } catch {
+      // The app can still start when an old notification cannot be read.
+    }
+  }
+
   async installUpdate(): Promise<void> {
     if (!this.updater) throw new Error("Модуль обновлений недоступен");
+    const update = this.updater.snapshot();
+    if (update.status === "downloaded" && update.version) {
+      const news = { version: update.version, title: update.releaseTitle ?? null, notes: update.releaseNotes ?? null };
+      await this.secureStore.put("update_news", Buffer.from(JSON.stringify(news))).catch(() => {});
+    }
     await this.updater.install(
       () => this.shutdown("app_update"),
       () => this.emit("updateInstalling"),
@@ -1147,6 +1332,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
   }
 
   async restoreAfterSystemResume(): Promise<void> {
+    if (this.state.pauseUntil || this.pauseDisconnect) return;
     if (this.guestConnection.active) { await this.guestConnection.probe(); return; }
     if (this.resumePromise) return this.resumePromise;
     const generation = this.connectionGeneration;
@@ -1226,9 +1412,12 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     this.patch({ statusDetail: "Вход выполнен" });
   }
 
-  private async loadTunnelProfile(subscriptionId: string): Promise<void> {
+  private async loadTunnelProfile(subscriptionId: string, background = false): Promise<void> {
+    const token = this.accessToken;
+    const response = await this.withSession((accessToken) => this.api.tunnelProfile(accessToken, subscriptionId));
+    if (this.guestConnection.active || this.accessToken !== token || this.state.selectedSubscriptionId !== subscriptionId) return;
+    if (background && ["connecting", "reconnecting", "disconnecting"].includes(this.state.status)) return;
     this.invalidateRouteMeasurements();
-    const response = await this.withSession((token) => this.api.tunnelProfile(token, subscriptionId));
     const plaintext = decryptTunnelProfile(this.identity, response.profile);
     try {
       const profile = prepareTunnelProfile(plaintext, subscriptionId);
@@ -1253,7 +1442,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
 
   private async backgroundTick(): Promise<void> {
     const now = Date.now();
-    void this.endpointsStore.refresh(ENDPOINTS_REFRESH_MS);
+    void this.endpointsStore.refresh(ENDPOINTS_REFRESH_MS).then(() => this.routingAssets.refresh());
     const stored = this.remoteStored;
     if (!stored || now - stored.fetchedAt >= stored.config.refreshAfterSeconds * 1_000) await this.refreshRemoteConfig();
     else await this.updateAnnouncements();
@@ -1532,6 +1721,77 @@ export class AppController extends EventEmitter<AppControllerEvents> {
       : "Основной выход недоступен. Состояние отдельных маршрутов — в «Моих правилах».";
   }
 
+  private disabledProtocols(): ReadonlySet<string> {
+    const scoped = this.operatorProtocolRestrictions;
+    return currentDisabledProtocols(this.remoteStored, scoped, scoped ? this.protocolHistory.networkKey() : null, Date.now());
+  }
+
+  private isProtocolDisabled(server: TunnelServer): boolean {
+    return this.disabledProtocols().has(protocolOf(server));
+  }
+
+  private assertProtocolAllowed(server: TunnelServer): void {
+    if (this.isProtocolDisabled(server)) throw new Error(PROTOCOL_RESTRICTED_MESSAGE);
+  }
+
+  private buildAllowedTunnelConfig(profile: PreparedTunnelProfile, server: TunnelServer, settings = this.state.settings): Record<string, unknown> {
+    const disabled = this.disabledProtocols();
+    const protocols = new Set<string>([protocolOf(server)]);
+    if ([...protocols].some((protocol) => disabled.has(protocol))) throw new Error(PROTOCOL_RESTRICTED_MESSAGE);
+    const servers = profile.servers.filter((candidate) => !disabled.has(protocolOf(candidate)));
+    const config = buildXrayConfig({ ...profile, servers }, server, settings, this.routingAssets.russianCidrs(), currentXhttpMuxHosts(this.remoteStored));
+    const candidates = compiledServiceRoutes(config)?.automatic?.candidates ?? [];
+    const byId = new Map(servers.map((candidate) => [candidate.id, candidate]));
+    const installed = new Map<string, string>();
+    for (const candidate of candidates) {
+      const source = byId.get(candidate.id);
+      if (source) {
+        protocols.add(protocolOf(source));
+        installed.set(source.id, mainServerSourceKey(source));
+      }
+    }
+    this.installedMainSources.set(config, installed);
+    this.tunnelProtocols.set(config, protocols);
+    return config;
+  }
+
+  private assertTunnelProtocols(config: Record<string, unknown>): void {
+    const disabled = this.disabledProtocols();
+    const protocols = this.tunnelProtocols.get(config);
+    if (protocols && [...protocols].some((protocol) => disabled.has(protocol))) throw new Error(PROTOCOL_RESTRICTED_MESSAGE);
+  }
+
+  private async enforceProtocolRestrictions(): Promise<boolean> {
+    if (this.protocolSwitching) return true;
+    if (this.guestConnection.active || this.state.status !== "connected" || !this.lastConfig || !this.xray.isRunning()) return false;
+    const disabled = this.disabledProtocols();
+    const installed = this.tunnelProtocols.get(this.lastConfig);
+    const active = this.activeMainServer() ?? this.selectedServer();
+    const activeBlocked = active !== null && disabled.has(protocolOf(active));
+    if (!activeBlocked && ![...(installed ?? [])].some((protocol) => disabled.has(protocol))) return false;
+    const target = !activeBlocked && active ? active
+      : this.state.settings.automaticServer ? this.bestServer(this.state.servers) : null;
+    this.protocolSwitching = true;
+    try {
+      if (target) {
+        await this.selectServer(target.id);
+      } else {
+        const replacement = this.stopTunnelForReplacement();
+        const intent = this.connectionIntent;
+        await replacement;
+        if (this.connectionIntent !== intent) return true;
+        this.lastConfig = null;
+        void this.telemetry.finish("error", "protocol_disabled");
+        this.patch({ status: "error", statusDetail: PROTOCOL_RESTRICTED_MESSAGE, sessionStartedAt: null, busy: false });
+      }
+    } catch (error) {
+      this.addLog(`Отключение протокола: ${messageOf(error)}`);
+    } finally {
+      this.protocolSwitching = false;
+    }
+    return true;
+  }
+
   private serviceProfileFor(server: TunnelServer): PreparedTunnelProfile {
     if (!this.profile) throw new Error("Профиль не загружен");
     const profile = { ...this.profile };
@@ -1541,7 +1801,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     const policy = key && !this.serviceRouteState.excluded(profile.subscriptionId, key)
       ? this.serviceRoutesRollback ? this.serviceRouteState.good(profile.subscriptionId) ?? profile.serviceRoutes
         : this.serviceRouteState.effective(profile.subscriptionId, key) ?? profile.serviceRoutes : undefined;
-    if (policy) profile.serviceRoutes = policy;
+    if (policy && serviceExitForServer(policy, server)) profile.serviceRoutes = policy;
     else delete profile.serviceRoutes;
     return profile;
   }
@@ -1559,15 +1819,18 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     if (!endpoint || !key) return false;
     const previous = this.serviceRouteState.good(profile.subscriptionId) ?? profile.serviceRoutes;
     const token = this.accessToken;
+    const intent = this.connectionIntent;
+    const isCurrent = (): boolean => this.profile === profile && this.accessToken === token
+      && this.connectionIntent === intent && this.selectedServer()?.id === server.id && !this.guestConnection.active;
     try {
       const response = await this.api.serviceRouteProfile(token, profile.subscriptionId,
         { address: endpoint.host, port: endpoint.port,
           protocol: "tuic" in server && server.tuic ? "tuic" : String(server.outbound.protocol) });
-      if (this.profile !== profile || this.accessToken !== token || this.selectedServer()?.id !== server.id) return false;
+      if (!isCurrent()) return false;
       if (response.ok !== true || typeof response.applicable !== "boolean") throw new Error("Некорректный ответ политики");
       if (!response.applicable) {
         await this.serviceRouteState.classified(profile.subscriptionId, key, false);
-        if (this.profile !== profile || this.accessToken !== token) return false;
+        if (!isCurrent()) return false;
         this.xray.serviceRoutes?.setPolicySuspended(true);
         if (previous) this.serviceRouteStatusChanged({ revision: previous.revision, fingerprint: previous.fingerprint,
           state: "suspended", routes: [], detail: "excluded_mode" });
@@ -1577,7 +1840,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
       const policy = parseServiceRoutePolicy(response.profile);
       if (!policy || !serviceExitForServer(policy, server)) throw new Error("Политика сервисных маршрутов не получена");
       await this.serviceRouteState.classified(profile.subscriptionId, key, true);
-      if (this.profile !== profile || this.accessToken !== token) return false;
+      if (!isCurrent()) return false;
       this.serviceRouteState.propose(profile.subscriptionId, policy);
       this.xray.serviceRoutes?.setPolicySuspended(false);
       // The live-events stream reopens every 14 minutes and each "ready" asks
@@ -1585,11 +1848,13 @@ export class AppController extends EventEmitter<AppControllerEvents> {
       // when it was never acknowledged (Smart Auto without rules stays pending):
       // restarting for it dropped every connection.
       const running = this.lastConfig ? compiledServiceRoutes(this.lastConfig)?.policy : undefined;
-      const current = previous?.fingerprint === policy.fingerprint || running?.fingerprint === policy.fingerprint;
+      const current = this.xray.isRunning()
+        ? running?.fingerprint === policy.fingerprint
+        : previous?.fingerprint === policy.fingerprint;
       if (current) this.xray.serviceRoutes?.acknowledgeRevision(policy);
       return !current;
     } catch {
-      if (this.profile !== profile || this.accessToken !== token) return false;
+      if (!isCurrent()) return false;
       this.patch({ serviceRouteNotice: previous
         ? "Новые настройки недоступны. Сохраняются последние рабочие маршруты."
         : "Сервисные маршруты ожидают загрузки; применение ещё не подтверждено." });
@@ -1630,6 +1895,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
   }
 
   private applyServiceRoutes(): Promise<void> {
+    if (!this.profile || !this.accessToken || this.guestConnection.active || this.serviceRoutesRollback) return Promise.resolve();
     if (this.state.busy) {
       if (!this.serviceRoutesRetry) this.serviceRoutesRetry = setTimeout(() => {
         this.serviceRoutesRetry = null; void this.applyServiceRoutes().catch(() => {});
@@ -1641,14 +1907,19 @@ export class AppController extends EventEmitter<AppControllerEvents> {
   }
 
   private async applyServiceRoutesOnce(): Promise<void> {
-    if (!this.profile || !this.accessToken) return;
+    const profile = this.profile;
+    const token = this.accessToken;
+    const intent = this.connectionIntent;
+    if (!profile || !token) return;
     const server = this.selectedServer();
     if (!server) return;
     const changed = await this.refreshServiceRoutePolicy(server);
-    const profile = this.profile;
+    const isCurrent = (): boolean => this.profile === profile && this.accessToken === token
+      && this.connectionIntent === intent && this.selectedServer()?.id === server.id && !this.guestConnection.active;
+    if (!isCurrent()) return;
     const candidateProfile = this.serviceProfileFor(server); const policy = candidateProfile.serviceRoutes;
     if (!changed || !policy || !serviceExitForServer(policy, server) || !this.xray.isRunning()) return;
-    const candidate = buildXrayConfig(candidateProfile, server, this.state.settings);
+    const candidate = this.buildAllowedTunnelConfig(candidateProfile, server);
     const compiled = compiledServiceRoutes(candidate);
     if (compiled && ["unsupported", "error", "suspended"].includes(compiled.status.state)) {
       this.serviceRouteStatusChanged(compiled.status); this.serviceRouteState.discard(profile.subscriptionId);
@@ -1663,11 +1934,19 @@ export class AppController extends EventEmitter<AppControllerEvents> {
       this.patch({ serviceRouteNotice: "Новые правила не прошли проверку; сохранены предыдущие рабочие маршруты." });
       return;
     }
-    await this.stopTunnelForReplacement();
+    if (!isCurrent() || !this.xray.isRunning()) return;
+    const replacement = this.stopTunnelForReplacement();
+    const replacementIntent = this.connectionIntent;
+    await replacement;
+    if (this.connectionIntent !== replacementIntent) return;
+    const connecting = this.connect();
+    const connectIntent = this.connectionIntent;
     try {
-      await this.connect();
+      await connecting;
+      if (this.connectionIntent !== connectIntent) return;
       if (this.xray.serviceRoutes?.snapshot?.state === "error") throw new Error("API не подтвердил применение маршрутов");
     } catch (error) {
+      if (this.connectionIntent !== connectIntent) return;
       this.serviceRouteState.discard(profile.subscriptionId);
       if (this.profile === profile) {
         if (this.xray.isRunning()) await this.stopTunnelForReplacement();
@@ -1980,9 +2259,17 @@ export class AppController extends EventEmitter<AppControllerEvents> {
   private refreshRemoteConfig(): Promise<void> {
     this.remoteRefresh ??= (async () => {
       const outside = !this.tunnelActive();
+      const network = outside ? this.protocolHistory.networkKey() : null;
       const fetched = await this.remoteConfig.fetch();
       if (!fetched) return;
-      this.remoteStored = mergeFetched(this.remoteStored, fetched, Date.now(), !outside || this.tunnelActive());
+      const at = Date.now();
+      const throughTunnel = !outside || this.tunnelActive();
+      if (!throughTunnel && network && network === this.protocolHistory.networkKey()) {
+        const protocols = fetched.config.disabledProtocols?.operator;
+        this.operatorProtocolRestrictions = protocols?.length ? { network, fetchedAt: at, protocols } : null;
+      }
+      this.remoteStored = mergeFetched(this.remoteStored, fetched, at, throughTunnel);
+      await this.enforceProtocolRestrictions();
       await this.remoteConfigStore.save(this.remoteStored);
       void this.applyServiceRoutes().catch(() => {});
       await this.updateAnnouncements();
@@ -2066,8 +2353,10 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     const changes = syncedChanges(previous, next);
     // Until the first exchange joins them, favourites are not edits of the account's list.
     if (!this.favoritesJoined) delete changes.favoriteNodes;
-    if (!Object.keys(changes).length) return;
+    const dropPendingProvider = previous.dnsServer !== next.dnsServer && !dnsProviderFor(next.dnsServer) && this.pendingSync.dnsProvider !== undefined;
+    if (!Object.keys(changes).length && !dropPendingProvider) return;
     this.pendingSync = { ...this.pendingSync, ...changes };
+    if (dropPendingProvider) delete this.pendingSync.dnsProvider;
     await this.saveSyncState();
     if (this.settingsPushTimer) clearTimeout(this.settingsPushTimer);
     this.settingsPushTimer = setTimeout(() => {
@@ -2086,13 +2375,20 @@ export class AppController extends EventEmitter<AppControllerEvents> {
 
   private async exchangeSettings(): Promise<void> {
     if (!this.state.settings.syncSettings || !this.accessToken) return;
-    const sent = { ...this.pendingSync };
+    const config = this.remoteStored?.config;
+    const releaseSupportsDns = config !== undefined && flagEnabled(config, "sync_dns_provider", this.identity.deviceId());
+    const compatible = (settings: SyncedSettings): SyncedSettings => {
+      const payload = { ...settings };
+      if (!releaseSupportsDns) delete payload.dnsProvider;
+      return payload;
+    };
+    const sent = compatible(this.pendingSync);
     let document = parseSettingsDocument(Object.keys(sent).length
       ? await this.withSession((token) => this.api.updateSettings(token, sent))
       : await this.withSession((token) => this.api.settings(token)));
     if (document?.revision === 0) {
       // Nothing saved for this account yet: this computer's settings become the shared ones.
-      const seed = portableSettings(this.state.settings);
+      const seed = compatible(portableSettings(this.state.settings));
       document = parseSettingsDocument(await this.withSession((token) => this.api.updateSettings(token, seed)));
     }
     if (!document) throw new Error("Сервер вернул некорректные настройки");
@@ -2102,13 +2398,13 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     await this.saveSyncState();
     this.lastSettingsSyncAt = Date.now();
     if (!this.state.settings.syncSettings) return;
-    const patch = remotePatch(this.state.settings, document.settings, this.pendingSync);
+    const patch = remotePatch(this.state.settings, compatible(document.settings), this.pendingSync);
     if (Object.keys(patch).length) {
       this.addLog(`Настройки синхронизированы с аккаунтом: ${Object.keys(patch).join(", ")}`);
       await this.updateSettings(patch, "sync");
     }
     this.patch({ settingsSyncedAt: Date.now() });
-    if (Object.keys(this.pendingSync).length) this.schedulePushIfIdle();
+    if (Object.keys(compatible(this.pendingSync)).length) this.schedulePushIfIdle();
   }
 
   /**
@@ -2227,6 +2523,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
   }
 
   private async clearLocalSession(statusDetail: string | null): Promise<void> {
+    this.clearPause();
     this.cancelRouteProbes();
     this.invalidateRouteMeasurements();
     if (this.serviceRoutesRetry) clearTimeout(this.serviceRoutesRetry);
@@ -2248,6 +2545,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     this.lastServiceRouteReport = null;
     this.patch({ serviceRoutes: null, serviceRouteNotice: null, serviceRouteDetails: [] });
     this.lastConfig = null;
+    this.lastTuic = undefined;
     this.lastTrustTunnel = undefined;
     this.settingsRevision = 0;
     this.pendingSync = {};
@@ -2337,7 +2635,8 @@ export class AppController extends EventEmitter<AppControllerEvents> {
             if (server) {
               this.patch({ selectedServerId: server.id });
               await this.secureStore.put("selected_server", Buffer.from(server.id));
-              this.lastConfig = buildXrayConfig(this.profile, server, this.state.settings);
+              this.lastConfig = this.buildAllowedTunnelConfig(this.profile, server);
+              this.lastTuic = server.tuic;
               this.lastTrustTunnel = server.trustTunnel;
             }
           }
@@ -2426,6 +2725,9 @@ export class AppController extends EventEmitter<AppControllerEvents> {
 
   private handleTrafficStats(downloadBytes: number, uploadBytes: number): void {
     if (this.guestConnection.active) { this.patch({ downloadBytes, uploadBytes }); return; }
+    const downloaded = downloadBytes >= this.lastRawDownload ? downloadBytes - this.lastRawDownload : downloadBytes;
+    const uploaded = uploadBytes >= this.lastRawUpload ? uploadBytes - this.lastRawUpload : uploadBytes;
+    this.trafficHistory.record(downloaded, uploaded);
     if (downloadBytes < this.lastRawDownload) this.trafficDownloadOffset += this.lastRawDownload;
     if (uploadBytes < this.lastRawUpload) this.trafficUploadOffset += this.lastRawUpload;
     this.lastRawDownload = downloadBytes;
@@ -2439,16 +2741,19 @@ export class AppController extends EventEmitter<AppControllerEvents> {
       this.launchTrafficCheck(0);
     }
     if (totalDownload !== this.state.downloadBytes || totalUpload !== this.state.uploadBytes) {
-      this.patch({ downloadBytes: totalDownload, uploadBytes: totalUpload });
+      this.patch({ downloadBytes: totalDownload, uploadBytes: totalUpload, trafficHistory: this.trafficHistory.history() });
     }
   }
 
   private async startXray(config: Record<string, unknown>, generation: number): Promise<void> {
+    this.assertTunnelProtocols(config);
     this.assertCurrentConnection(generation);
-    await this.xray.start(config, undefined, this.lastTrustTunnel);
+    await this.xray.start(config, undefined, this.lastTrustTunnel, this.lastTuic);
     try {
+      this.assertTunnelProtocols(config);
       this.assertCurrentConnection(generation);
       await this.killSwitch.allowTunnel();
+      this.assertTunnelProtocols(config);
       this.assertCurrentConnection(generation);
     } catch (error) {
       await this.xray.stop();
@@ -2499,6 +2804,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     this.patch({ status: "reconnecting", statusDetail: "Применение изменений соединения…" });
     await this.runTunnelOperation(() => this.xray.stop());
     this.lastConfig = null;
+    this.lastTuic = undefined;
     this.lastTrustTunnel = undefined;
   }
 
@@ -2696,6 +3002,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
    */
   private async checkMaintenance(): Promise<void> {
     if (this.guestConnection.active) return;
+    if (await this.enforceProtocolRestrictions()) return;
     const now = Date.now();
     const marked = this.serverMaintenance(now);
     if (JSON.stringify(marked) !== JSON.stringify(this.state.serverMaintenance)) this.patch({ serverMaintenance: marked });
@@ -2796,7 +3103,8 @@ export class AppController extends EventEmitter<AppControllerEvents> {
 
   /** Servers the automatic choice may take. */
   private automaticCandidates(servers: TunnelServer[]): TunnelServer[] {
-    servers = servers.filter((server) => !server.trustTunnel && server.id !== EXTERNAL_AUTO_ID);
+    const disabled = this.disabledProtocols();
+    servers = servers.filter((server) => !server.trustTunnel && !server.tuic && server.id !== EXTERNAL_AUTO_ID && !disabled.has(protocolOf(server)));
     // A home exit («🏠») is only ever the user's own choice.
     const ordinary = servers.filter((item) => !isHomeRoadServer(item.name));
     const pool = ordinary.length ? ordinary : servers;
@@ -2812,7 +3120,9 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     const history = this.protocolHistory.current();
     const network = this.protocolHistory.networkKey();
     const relays = this.serverRelayHosts();
-    const candidates = servers.map((server) => this.smartCandidate(server, view, now, history, network, relays));
+    const disabled = this.disabledProtocols();
+    const candidates = servers.filter((server) => !disabled.has(protocolOf(server)))
+      .map((server) => this.smartCandidate(server, view, now, history, network, relays));
     return rankSmart(candidates, currentAdvice(this.remoteStored, now), spreadSeed(this.protocolHistory.localSalt(), now));
   }
 
@@ -2828,7 +3138,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
 
   private routeProbeSource(server: TunnelServer): Record<string, unknown> {
     const profile = { ...this.serviceProfileFor(server) }; delete profile.serviceRoutes;
-    return buildXrayConfig(profile, server, { ...this.state.settings, automaticServer: false });
+    return this.buildAllowedTunnelConfig(profile, server, { ...this.state.settings, automaticServer: false });
   }
 
   private smartAutoLiveChanged(update: LiveAutoUpdate): void {
@@ -3098,6 +3408,7 @@ export class AppController extends EventEmitter<AppControllerEvents> {
     this.telemetry.flushSoon();
     // A new network or server may not carry what worked before.
     this.startTrafficCheck();
+    void this.applyServiceRoutes().catch(() => {});
   }
 
   private addLog(line: string): void {
@@ -3131,6 +3442,11 @@ export class AppController extends EventEmitter<AppControllerEvents> {
       void setAutostart(this.state.settings.launchAtLogin).catch(() => this.addLog("Не удалось обновить автозапуск Linux"));
     }
   }
+}
+
+/** A refreshed profile can retain a server ID while changing its credentials. */
+function mainServerSourceKey(server: TunnelServer): string {
+  return createHash("sha256").update(JSON.stringify([server.outbound, server.countryCode])).digest("hex");
 }
 
 interface AttemptProgress {
@@ -3192,13 +3508,14 @@ function mapAccount(response: MobileAccountResponse): AccountSummary {
 function validateSettings(value: AppSettings): AppSettings {
   if (!(["global", "bypassRu", "blockedOnly"] as const).includes(value.routingMode)) throw new Error("Некорректный режим маршрутизации");
   if (!(["system", "dark", "light", "amoled"] as const).includes(value.theme)) throw new Error("Некорректная тема");
-  if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(value.dnsServer)) throw new Error("Некорректный DNS-сервер");
+  if (typeof value.dnsServer !== "string" || !isIPv4(value.dnsServer)) throw new Error("Некорректный DNS-сервер");
   return {
     routingMode: value.routingMode,
     automaticServer: Boolean(value.automaticServer),
     autoReconnect: Boolean(value.autoReconnect),
     killSwitch: Boolean(value.killSwitch),
     useDoh: Boolean(value.useDoh),
+    autoInstallUpdates: value.autoInstallUpdates === true,
     dnsServer: value.dnsServer,
     theme: value.theme,
     launchAtLogin: Boolean(value.launchAtLogin),

@@ -14,6 +14,7 @@ import selectors
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -28,6 +29,7 @@ CORE = Path("/var/lib/levik-vpn/core")
 ACCOUNT = "levik-vpn-core"
 TRUSTTUNNEL_SHA256 = "b0ffa6dd6ee9f04bf53070a6cd07294748180417de1fc3b3d50f519fcfd9bc36"
 SAFE_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C"}
+DNS_NAME_PATTERN = r"(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+"
 # setpriv restores PDEATHSIG after changing credentials. Check the parent again
 # after that transition to close the interval during which Linux clears it.
 CORE_EXEC = "import os,sys; os.getppid() == int(sys.argv[1]) or sys.exit(1); os.execv(sys.argv[2], sys.argv[2:])"
@@ -218,7 +220,7 @@ def trust_tunnel_config(endpoint, interface, port, user_id):
     if type(endpoint["port"]) is not int or not 1 <= endpoint["port"] <= 65535 or type(endpoint["quic"]) is not bool:
         raise ValueError("Invalid TrustTunnel transport")
     for name, pattern in (("username", r"[a-f0-9]{32}"), ("password", r"[A-Za-z0-9_-]{43}"),
-                          ("serverName", r"(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")):
+                          ("serverName", DNS_NAME_PATTERN)):
         if not isinstance(endpoint[name], str) or not re.fullmatch(pattern, endpoint[name]):
             raise ValueError("Invalid TrustTunnel profile")
     if not isinstance(interface, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", interface) or interface in ("lo", TUN):
@@ -226,13 +228,64 @@ def trust_tunnel_config(endpoint, interface, port, user_id):
     tls = {"enabled": True, "server_name": endpoint["serverName"]}
     if not endpoint["quic"]:
         tls["utls"] = {"enabled": True, "fingerprint": "chrome"}
+    outbound = {"type": "trusttunnel", "tag": "trusttunnel", "server": endpoint["address"], "server_port": endpoint["port"],
+                "username": endpoint["username"], "password": endpoint["password"], "quic": endpoint["quic"],
+                "bind_interface": interface, "tls": tls}
+    return sidecar_config(outbound, port, user_id)
+
+
+def tuic_config(endpoint, interface, port, user_id):
+    if not isinstance(endpoint, dict) or set(endpoint) != {"address", "port", "uuid", "password", "serverName", "alpn",
+                                                           "congestionControl", "udpRelayMode", "caCertificatePem"}:
+        raise ValueError("Invalid TUIC profile")
+    address = endpoint["address"]
+    if not isinstance(address, str) or not re.fullmatch(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}", address):
+        raise ValueError("Invalid TUIC address")
+    try:
+        ipaddress.IPv4Address(address)
+    except ipaddress.AddressValueError:
+        raise ValueError("Invalid TUIC address") from None
+    if address.split(".", 1)[0] in ("0", "127"):
+        raise ValueError("Invalid TUIC address")
+    if type(endpoint["port"]) is not int or not 1 <= endpoint["port"] <= 65535:
+        raise ValueError("Invalid TUIC port")
+    for name, pattern in (("uuid", r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),
+                          ("password", r"[A-Za-z0-9_-]{16,128}"), ("serverName", DNS_NAME_PATTERN)):
+        if not isinstance(endpoint[name], str) or not re.fullmatch(pattern, endpoint[name]):
+            raise ValueError("Invalid TUIC profile")
+    if endpoint["congestionControl"] not in ("bbr", "cubic", "new_reno") or endpoint["udpRelayMode"] not in ("native", "quic"):
+        raise ValueError("Invalid TUIC transport")
+    alpn = endpoint["alpn"]
+    if not isinstance(alpn, list) or not 1 <= len(alpn) <= 4 or any(
+            not isinstance(item, str) or not re.fullmatch(r"[A-Za-z0-9./-]{1,32}", item) for item in alpn):
+        raise ValueError("Invalid TUIC ALPN")
+    if not isinstance(interface, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", interface) or interface in ("lo", TUN):
+        raise ValueError("Invalid TUIC network interface")
+    pem = endpoint["caCertificatePem"]
+    if not isinstance(pem, str) or len(pem) > 8192 or not re.fullmatch(
+            r"-----BEGIN CERTIFICATE-----\n(?:[A-Za-z0-9+/=]{1,64}\n)+-----END CERTIFICATE-----\n?", pem):
+        raise ValueError("Invalid TUIC certificate")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    try:
+        context.load_verify_locations(cadata=pem)
+    except ssl.SSLError:
+        raise ValueError("Invalid TUIC certificate") from None
+    if context.cert_store_stats()["x509_ca"] != 1:
+        raise ValueError("Invalid TUIC CA")
+    outbound = {"type": "tuic", "tag": "levik-tuic", "server": address, "server_port": endpoint["port"],
+                "uuid": endpoint["uuid"], "password": endpoint["password"], "heartbeat": "10s",
+                "congestion_control": endpoint["congestionControl"], "udp_relay_mode": endpoint["udpRelayMode"],
+                "bind_interface": interface,
+                "tls": {"enabled": True, "server_name": endpoint["serverName"], "alpn": alpn, "certificate": [pem]}}
+    return sidecar_config(outbound, port, user_id)
+
+
+def sidecar_config(outbound, port, user_id):
     return {
         "log": {"disabled": True},
         "inbounds": [{"type": "vless", "listen": "127.0.0.1", "listen_port": port, "users": [{"uuid": user_id}]}],
-        "outbounds": [{"type": "trusttunnel", "tag": "trusttunnel", "server": endpoint["address"], "server_port": endpoint["port"],
-                       "username": endpoint["username"], "password": endpoint["password"], "quic": endpoint["quic"],
-                       "bind_interface": interface, "tls": tls}],
-        "route": {"final": "trusttunnel"},
+        "outbounds": [outbound],
+        "route": {"final": outbound["tag"]},
     }
 
 
@@ -330,34 +383,38 @@ class Network:
                     self.sidecar.wait(timeout=3)
                 self.sidecar = None
 
-    def start(self, config, trust_tunnel=None):
+    def start(self, config, trust_tunnel=None, tuic=None):
         address = validate_config(config)
+        if trust_tunnel is not None and tuic is not None:
+            raise ValueError("Choose one tunnel protocol")
         self.stop()
-        if trust_tunnel is None:
+        if trust_tunnel is None and tuic is None:
             self.start_core(config, address)
             return
+        name, endpoint, build_config = ("TUIC", tuic, tuic_config) if tuic is not None else ("TrustTunnel", trust_tunnel, trust_tunnel_config)
         try:
-            self.start_trust_tunnel(config, trust_tunnel)
+            self.start_sidecar(config, endpoint, name, build_config)
             self.start_core(config, address)
         except Exception:
             self.stop()
             raise
 
-    def start_trust_tunnel(self, config, endpoint):
+    def start_sidecar(self, config, endpoint, name, build_config):
         if not self.trust_tunnel_ready:
-            raise ValueError("TrustTunnel component missing; reinstall Levik VPN")
-        first = config["outbounds"][0]
+            raise ValueError(f"{name} component missing; reinstall Levik VPN")
+        outbounds = config.get("outbounds")
+        first = outbounds[0] if isinstance(outbounds, list) and outbounds else None
         expected = {"vnext": [{"address": "127.0.0.1", "port": 1, "users": [
             {"id": "00000000-0000-4000-8000-000000000000", "encryption": "none"},
         ]}]}
-        if first.get("protocol") != "vless" or first.get("settings") != expected:
-            raise ValueError("Invalid TrustTunnel local outbound")
+        if not isinstance(first, dict) or first.get("protocol") != "vless" or first.get("settings") != expected:
+            raise ValueError(f"Invalid {name} local outbound")
         tun = next(item for item in config["inbounds"] if item["protocol"] == "tun")
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
         user_id = str(uuid.uuid4())
-        local = trust_tunnel_config(endpoint, tun["settings"].get("autoOutboundsInterface"), port, user_id)
+        local = build_config(endpoint, tun["settings"].get("autoOutboundsInterface"), port, user_id)
         account = self.account
         command = ["setpriv", f"--reuid={account.pw_uid}", f"--regid={account.pw_gid}", "--clear-groups",
                    "--pdeathsig=SIGKILL", "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all",
@@ -378,7 +435,7 @@ class Network:
                     return
             except OSError:
                 time.sleep(0.1)
-        raise ValueError("TrustTunnel failed to start")
+        raise ValueError(f"{name} failed to start")
 
     def start_core(self, config, address):
         account = self.account
@@ -424,7 +481,7 @@ class Network:
 
     def command(self, message):
         command = message.get("command")
-        if command == "start": self.start(message.get("config"), message.get("trustTunnel"))
+        if command == "start": self.start(message.get("config"), message.get("trustTunnel"), message.get("tuic"))
         elif command == "stop": self.stop()
         elif command == "stats":
             if not self.core or self.core.poll() is not None:

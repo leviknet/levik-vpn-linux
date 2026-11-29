@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { prepareTunnelProfile } from "../src/main/vpn/tunnelProfile";
+import { X509Certificate } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { parseTuic, prepareTunnelProfile } from "../src/main/vpn/tunnelProfile";
 import { bindXrayOutboundInterface, buildXrayConfig } from "../src/main/vpn/xrayConfig";
 import type { AppSettings } from "../src/shared/contracts";
+import { groupServers, serverProtocolShortLabel } from "../src/shared/serverGroups";
 
 const settings: AppSettings = {
   routingMode: "bypassRu",
@@ -27,7 +31,46 @@ const settings: AppSettings = {
   syncSettings: false, sharePresence: true, sleepAtHome: true,
 };
 
+const tuicCa = new X509Certificate(readFileSync(resolve("tests/fixtures/tuic-test-ca.txt")));
+const tuicId = "11111111-1111-4111-8111-111111111111";
+const tuicPassword = "test-only-password-012345";
+
+function tuicLink(overrides: Record<string, string> = {}, address = "192.0.2.4"): string {
+  const query = new URLSearchParams({ sni: "tuic.example.com", levik_ca: tuicCa.raw.toString("base64url"), ...overrides });
+  return `tuic://${tuicId}:${tuicPassword}@${address}:10443?${query.toString()}#${encodeURIComponent("🇩🇪 TUIC")}`;
+}
+
 describe("Linux tunnel profile", () => {
+  it("keeps TUIC credentials out of Xray config and routes through the local VLESS hop", () => {
+    const raw = { version: 1, profileId: "tuic", subscriptionId: "one", source: { content: tuicLink() } };
+    const profile = prepareTunnelProfile(Buffer.from(JSON.stringify(raw)), "one");
+    const [server] = profile.servers;
+    expect(server?.tuic).toEqual({ address: "192.0.2.4", port: 10443, uuid: tuicId, password: tuicPassword,
+      serverName: "tuic.example.com", alpn: ["h3"], congestionControl: "bbr", udpRelayMode: "native", caCertificatePem: tuicCa.toString() });
+    expect(server?.countryCode).toBe("DE");
+    expect(server?.outbound).toMatchObject({ protocol: "tuic", settings: { address: "192.0.2.4", port: 10443 } });
+    const config = buildXrayConfig(profile, server!, { ...settings, antiDpiEnabled: true });
+    expect(config.outbounds).toMatchObject([{ tag: server!.tag, protocol: "vless", settings: { vnext: [{ address: "127.0.0.1", port: 1 }] } },
+      { protocol: "freedom" }, { protocol: "blackhole" }]);
+    expect(JSON.stringify(config)).not.toContain(tuicPassword);
+  });
+
+  it("skips TUIC links with invalid anchors, addresses, credentials, or transport values", () => {
+    for (const link of [tuicLink({ levik_ca: "AAAA" }), tuicLink({ levik_ca: "" }), tuicLink({ alpn: "h3," }),
+      tuicLink({ sni: "not a name" }), tuicLink({ congestion_control: "reno" }), tuicLink({}, "example.com"),
+      tuicLink({}, "127.0.0.1"), tuicLink().replace(tuicPassword, "%FF"), `${tuicLink()}%ZZ`]) {
+      expect(parseTuic(link, 0)).toEqual([]);
+    }
+  });
+
+  it("groups TUIC with the matching server while keeping VLESS the default variant", () => {
+    const vless = `vless://${tuicId}@192.0.2.4:443#${encodeURIComponent("🇩🇪 Frankfurt")}`;
+    const raw = { version: 1, profileId: "tuic", subscriptionId: "one", source: { content: `${vless}\n${tuicLink()}` } };
+    const profile = prepareTunnelProfile(Buffer.from(JSON.stringify(raw)), "one");
+    const groups = groupServers(profile.servers);
+    expect(groups.map((group) => group.variants.map(serverProtocolShortLabel))).toEqual([["VLESS", "TUIC"]]);
+  });
+
   it("converts VLESS Reality share links without exposing Android dependencies", () => {
     const profile = {
       version: 1,
@@ -61,6 +104,20 @@ describe("Linux tunnel profile", () => {
       network: "tcp,udp",
       outboundTag: "direct",
     }));
+  });
+
+  it("routes Discord media through the VPN in selective mode", () => {
+    const raw = { version: 1, profileId: "dns", subscriptionId: "one",
+      source: { content: "vless://11111111-1111-4111-8111-111111111111@192.0.2.1:443#Server" } };
+    const profile = prepareTunnelProfile(Buffer.from(JSON.stringify(raw)), "one");
+    const [server] = profile.servers;
+    const config = buildXrayConfig(profile, server!, { ...settings, routingMode: "blockedOnly" });
+    expect(config.routing).toMatchObject({ rules: expect.arrayContaining([expect.objectContaining({
+      outboundTag: server!.tag, domain: expect.arrayContaining(["domain:discord.media", "domain:discordapp.net", "domain:discordcdn.com", "geosite:discord"]),
+    })]) });
+    expect(config.dns).toMatchObject({ servers: ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"] });
+    const adguard = buildXrayConfig(profile, server!, { ...settings, dnsServer: "94.140.14.14" });
+    expect(adguard.dns).toMatchObject({ servers: ["https://dns.adguard-dns.com/dns-query"] });
   });
 
   it("keeps the end-to-end encryption of a «🏠» home road link", () => {

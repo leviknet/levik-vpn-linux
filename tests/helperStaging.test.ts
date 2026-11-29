@@ -46,8 +46,8 @@ describe("AppImage helper staging", () => {
 
 describe("helper exit messages", () => {
   it("separates a dismissed dialog, failed authorization and startup errors", () => {
-    expect(helperExitMessage(126, null)).toBe("Авторизация отменена");
-    expect(helperExitMessage(127, null)).toContain("Авторизация не получена");
+    expect(helperExitMessage(126, null)).toBe("Запрос прав администратора отменён");
+    expect(helperExitMessage(127, null)).toContain("Система не выдала права администратора");
     expect(helperExitMessage(1, "nft not found")).toBe("Сетевой помощник не запустился: nft not found");
     expect(helperExitMessage(null, null)).toContain("Kill Switch");
   });
