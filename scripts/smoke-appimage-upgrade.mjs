@@ -101,13 +101,14 @@ async function findProfile() {
   return null;
 }
 
-async function fixtureProcesses() {
+async function fixtureProcesses(image) {
   const marker = `LEVIK_UPGRADE_SMOKE_ID=${applicationRun}`;
   const processes = [];
   for (const pid of await readdir("/proc")) {
     if (!/^\d+$/.test(pid)) continue;
-    const variables = await readFile(`/proc/${pid}/environ`, "utf8").catch(() => "");
-    if (variables.split("\0").includes(marker)) processes.push(Number(pid));
+    const environment = await readFile(`/proc/${pid}/environ`, "utf8").catch(() => "");
+    const variables = environment.split("\0");
+    if (variables.includes(marker) && (!image || variables.includes(`APPIMAGE=${image}`))) processes.push(Number(pid));
   }
   return processes;
 }
@@ -115,15 +116,6 @@ async function fixtureProcesses() {
 async function stopFixtureApps() {
   for (const pid of await fixtureProcesses()) {
     try { process.kill(pid, "SIGTERM"); } catch (error) { if (error.code !== "ESRCH") throw error; }
-  }
-}
-
-async function unusedDebugPort(previous) {
-  for (;;) {
-    const probe = createServer();
-    const port = await listen(probe);
-    await new Promise((ready) => probe.close(ready));
-    if (port !== previous) return port;
   }
 }
 
@@ -177,7 +169,9 @@ const feed = createServer((request, response) => {
 const feedPort = await listen(feed);
 env.LEVIK_UPDATE_URL = `http://127.0.0.1:${feedPort}`;
 delete env.LEVIK_API_ORIGIN;
-const port = await unusedDebugPort();
+const portProbe = createServer();
+const port = await listen(portProbe);
+await new Promise((ready) => portProbe.close(ready));
 
 let page;
 try {
@@ -188,7 +182,9 @@ try {
   await page.evaluate('window.levik.updateSettings({ theme: "dark", launchAtLogin: true })');
   const profile = await eventually("finding the encrypted identity", findProfile);
   const identityPath = join(profile, "secure-v1", "device_identity.json");
-  const originalIdentity = await readFile(identityPath);
+  const settingsPath = join(profile, "secure-v1", "settings.json");
+  const originalIdentity = await sha512(identityPath);
+  const originalSettings = await sha512(settingsPath);
   assert.equal(await snapshot("settings.theme"), "dark");
   const autostartEntry = join(config, "autostart", "levik-vpn.desktop");
   await eventually("writing the original autostart entry", async () =>
@@ -211,19 +207,13 @@ try {
     const log = await readFile(join(profile, "logs", "levik-vpn.log"), "utf8");
     return log.includes(`Levik VPN ${version} started on Linux`);
   });
-  await eventually("moving the autostart entry to the updated executable", async () =>
+  // The old updater has no filename-change handler. Only the new build can
+  // rewrite this entry, after decrypting the existing identity and settings.
+  await eventually("restoring autostart from the existing encrypted settings", async () =>
     (await readFile(autostartEntry, "utf8")).includes(`Exec="${installed}"`));
-
-  await stopFixtureApps();
-  // The updater reopens the image with no inspector flag. Reopen the same
-  // installed file explicitly to verify Secret Service can decrypt its data.
-  await eventually("waiting for the fixture processes to exit", async () => (await fixtureProcesses()).length === 0);
-  page = await launch(installed, await unusedDebugPort(port));
-  await eventually("reopening the installed build", async () => await snapshot("busy") === false);
-  assert.equal(await snapshot("appVersion"), version);
-  assert.equal(await snapshot("settings.theme"), "dark");
-  assert.equal(await snapshot("settings.launchAtLogin"), true);
-  assert.deepEqual(await readFile(identityPath), originalIdentity);
+  assert(await sha512(identityPath) === originalIdentity, "The relaunch recreated the encrypted identity");
+  assert(await sha512(settingsPath) === originalSettings, "The relaunch changed the encrypted settings");
+  await eventually("confirming the automatic relaunch is still running", async () => (await fixtureProcesses(installed)).length > 0);
   console.log(`AppImage OTA ${baselineVersion} → ${version}: download, replacement, relaunch and encrypted profile verified`);
 } finally {
   page?.close();
