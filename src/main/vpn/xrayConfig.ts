@@ -1,6 +1,7 @@
+import { applyRemoteTlsFragment } from "../../desktop-core/main/vpn/transportPolicy";
 import { withXhttpMux } from "../../desktop-core/main/vpn/xhttpMux";
 import { EXTERNAL_AUTO_ID } from "../../shared/externalPool";
-import { withServiceRoutes } from "./serviceRoutes";
+import { compiledServiceRoutes, withServiceRoutes } from "./serviceRoutes";
 import { isIP } from "node:net";
 import type { AppSettings, TunnelServer } from "../../shared/contracts";
 import type { PreparedTunnelProfile } from "./tunnelProfile";
@@ -47,6 +48,7 @@ export function buildXrayConfig(
   settings: AppSettings,
   russianCidrs: readonly string[] = RUSSIAN_IPS,
   xhttpMuxHosts: readonly string[] = [],
+  fragmentSniHosts: readonly string[] = [],
 ): Record<string, unknown> {
   const muxHosts = new Set(xhttpMuxHosts);
   if (server.id === EXTERNAL_AUTO_ID) throw new Error("Сначала проверьте безлимитные серверы");
@@ -93,7 +95,7 @@ export function buildXrayConfig(
     ? [`https://${dohHost ?? settings.dnsServer}/dns-query`]
     : [settings.dnsServer];
   if (settings.useDoh && settings.dnsServer === "1.1.1.1") dnsServers.push("https://8.8.8.8/dns-query");
-  return withServiceRoutes({
+  const config = withServiceRoutes({
     // Temporary bypass diagnostics: Xray emits ruleTag hits (including tcp:/udp:)
     // at info level. Keep ordinary connections at the existing warning level.
     log: { loglevel: "none" },
@@ -136,6 +138,10 @@ export function buildXrayConfig(
     automaticServer: settings.automaticServer,
     ...(settings.splitTunnelMode === "only" ? { onlyProcesses: processes, insertionIndex: includedAppRule ? rules.indexOf(includedAppRule) : rules.length } : {}), directTag: "direct",
     prepareOutbound: (candidate) => withEndpointResolution(withXhttpMux(withAntiDpi(candidate, settings), muxHosts)) });
+  if (!settings.antiDpiEnabled) {
+    applyRemoteTlsFragment(config, fragmentSniHosts, [server.tag, ...(compiledServiceRoutes(config)?.probes.map(({ tag }) => tag) ?? [])]);
+  }
+  return config;
 }
 
 function withAntiDpi(server: TunnelServer, settings: AppSettings): Record<string, unknown> {
