@@ -30,7 +30,7 @@ jobs:
       - name: Install Linux build and network test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3 nftables iproute2 libcap2-bin libarchive-tools openssl rpm dbus-x11 gnome-keyring xvfb xauth
+          sudo apt-get install -y python3 nftables iproute2 libcap2-bin libarchive-tools openssl rpm dbus-x11 gnome-keyring xvfb xauth x11-utils
       - run: npm ci
       - name: Set unique release version
         id: version

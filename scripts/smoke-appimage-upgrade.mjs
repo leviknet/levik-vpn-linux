@@ -88,7 +88,6 @@ const config = join(workspace, "config");
 const runtime = join(workspace, "runtime");
 const initial = join(appDirectory, baselineName);
 const installed = join(appDirectory, candidateName);
-const applicationRun = randomUUID();
 const env = { ...process.env, APPIMAGE_EXTRACT_AND_RUN: "1", XDG_CURRENT_DESKTOP: "GNOME", XDG_CONFIG_HOME: config,
   XDG_DATA_HOME: join(workspace, "data"), XDG_CACHE_HOME: join(workspace, "cache"), XDG_RUNTIME_DIR: runtime };
 
@@ -101,27 +100,22 @@ async function findProfile() {
   return null;
 }
 
-async function fixtureProcesses(image) {
-  const marker = `LEVIK_UPGRADE_SMOKE_ID=${applicationRun}`;
-  const processes = [];
-  for (const pid of await readdir("/proc")) {
-    if (!/^\d+$/.test(pid)) continue;
-    const environment = await readFile(`/proc/${pid}/environ`, "utf8").catch(() => "");
-    const variables = environment.split("\0");
-    if (variables.includes(marker) && (!image || variables.includes(`APPIMAGE=${image}`))) processes.push(Number(pid));
+function visibleAppWindow(previous) {
+  const query = (command, args) => spawnSync(command, args, { encoding: "utf8", timeout: 3_000 }).stdout ?? "";
+  const tree = query("xwininfo", ["-root", "-tree"]);
+  for (const [, id] of tree.matchAll(/^\s*(0x[0-9a-f]+)\s+"Levik VPN":/gmi)) {
+    if (!query("xwininfo", ["-id", id]).includes("Map State: IsViewable")) continue;
+    const owner = /^_NET_WM_PID\(CARDINAL\) = (\d+)$/m.exec(query("xprop", ["-id", id, "_NET_WM_PID"]));
+    const pid = owner ? Number(owner[1]) : null;
+    if (previous && (pid && previous.pid ? pid === previous.pid : id === previous.id)) continue;
+    return { id, pid };
   }
-  return processes;
-}
-
-async function stopFixtureApps() {
-  for (const pid of await fixtureProcesses()) {
-    try { process.kill(pid, "SIGTERM"); } catch (error) { if (error.code !== "ESRCH") throw error; }
-  }
+  return null;
 }
 
 async function launch(image, port) {
   const child = spawn(image, ["--no-sandbox", "--password-store=gnome-libsecret", `--remote-debugging-port=${port}`], {
-    env: { ...env, LEVIK_UPGRADE_SMOKE_ID: applicationRun }, stdio: ["ignore", "ignore", "inherit"],
+    env, stdio: ["ignore", "ignore", "inherit"],
   });
   child.on("error", (error) => console.error("Fixture AppImage could not start", error.message));
   return debugPage(port);
@@ -179,6 +173,7 @@ try {
   const snapshot = (property) => page.evaluate(`window.levik.snapshot().then(snapshot => snapshot.${property})`);
   await eventually("initializing the published build", async () => await snapshot("busy") === false);
   assert.equal(await snapshot("appVersion"), baselineVersion);
+  const originalWindow = await eventually("showing the published app window", () => visibleAppWindow());
   await page.evaluate('window.levik.updateSettings({ theme: "dark", launchAtLogin: true })');
   const profile = await eventually("finding the encrypted identity", findProfile);
   const identityPath = join(profile, "secure-v1", "device_identity.json");
@@ -213,11 +208,10 @@ try {
     (await readFile(autostartEntry, "utf8")).includes(`Exec="${installed}"`));
   assert(await sha512(identityPath) === originalIdentity, "The relaunch recreated the encrypted identity");
   assert(await sha512(settingsPath) === originalSettings, "The relaunch changed the encrypted settings");
-  await eventually("confirming the automatic relaunch is still running", async () => (await fixtureProcesses(installed)).length > 0);
+  await eventually("showing the automatic relaunch window", () => visibleAppWindow(originalWindow));
   console.log(`AppImage OTA ${baselineVersion} → ${version}: download, replacement, relaunch and encrypted profile verified`);
 } finally {
   page?.close();
-  await stopFixtureApps();
   feed.closeAllConnections();
   await new Promise((ready) => feed.close(ready));
 }
