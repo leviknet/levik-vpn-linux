@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -25,13 +25,14 @@ async function resources(missing?: string): Promise<{ resources: string; parent:
 }
 
 describe("AppImage helper staging", () => {
-  it("copies the helper and core out of the mount into a private directory", async () => {
+  it("captures the helper and manifest before staging only data files", async () => {
     const { resources: source, parent } = await resources();
     const staged = await stageHelper(source, parent);
-    expect(await readFile(staged.helper, "utf8")).toBe("linux/levik-network.py");
-    expect(await readFile(join(staged.helper, "..", "xray-integrity.json"), "utf8")).toBe("linux/xray-integrity.json");
+    expect(staged.script).toBe("linux/levik-network.py");
+    expect(staged.manifest).toBe("linux/xray-integrity.json");
     expect((await readdir(staged.assets)).sort()).toEqual(["geoip.dat", "geosite.dat", "xray"]);
     const [directory] = await readdir(parent);
+    expect(await readdir(join(parent, directory ?? ""))).toEqual(["xray"]);
     expect((await stat(join(parent, directory ?? ""))).mode & 0o777).toBe(0o700);
     await staged.cleanup();
     expect(await readdir(parent)).toEqual([]);

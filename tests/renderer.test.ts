@@ -32,7 +32,7 @@ const bridge: LevikDesktopApi = {
   refreshRemote: noop, sendRemoteCommand: vi.fn(async () => {}), openRemoteNote: vi.fn(async () => {}), setHomeRoad: vi.fn(async () => {}),
   diagnose: vi.fn(async () => ({ verdict: "SERVICE_RESTRICTED", text: "YouTube ограничен в России: через VPN он работает.", action: "connect" as const, actionLabel: "Подключить VPN" })),
   applyDiagnosisAction: vi.fn(async () => {}),
-  refreshDrop: noop, sendDropFiles: vi.fn(async () => {}), dropFilePaths: () => [], answerDrop: vi.fn(async () => {}),
+  refreshDrop: noop, sendDropFiles: vi.fn(async () => {}), hasSystemDropFiles: () => false, answerDrop: vi.fn(async () => {}),
   controlDrop: vi.fn(async () => {}), chooseDropFolder: noop, showDropFiles: noop,
   signInWithPairingCode: vi.fn(async () => {}),
   createDevicePairing: vi.fn(async () => ({ id: "74ea3429-0a7e-4f42-a4ef-50f019c13a39", uri: `https://leviknet.com/activate?pair=${"p".repeat(43)}`, code: "ABCD-EFGH-JK23", expiresAt: new Date(Date.now() + 300_000).toISOString() })),

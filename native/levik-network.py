@@ -163,10 +163,12 @@ def validate_config(config):
     return dns[0]
 
 
-def install_core(source):
+def install_core(source, manifest_json=None):
     # Copy only pinned bytes into a root-owned directory. AppImages are mounted
     # for the desktop user and cannot be executed directly by our service UID.
-    manifest = json.loads(Path(__file__).with_name("xray-integrity.json").read_text())
+    if manifest_json is None:
+        manifest_json = Path(__file__).with_name("xray-integrity.json").read_text()
+    manifest = json.loads(manifest_json)
     CORE.mkdir(parents=True, exist_ok=True, mode=0o755)
     for name in ("xray", "geoip.dat", "geosite.dat"):
         destination = CORE / name
@@ -511,7 +513,7 @@ def main():
         except BlockingIOError:
             raise ValueError("Another Levik VPN window already controls the network") from None
         recover_core()
-        account = install_core(Path(sys.argv[1]))
+        account = install_core(Path(sys.argv[1]), sys.argv[3] if sys.argv[0] == "-c" else None)
         ready = install_trust_tunnel(Path(sys.argv[2]) if len(sys.argv) > 2 else None)
         network = Network(account, ready)
     except Exception as error:
