@@ -31,6 +31,7 @@ const bridge: LevikDesktopApi = {
   dismissAnnouncement: vi.fn(async () => {}), openCabinet: vi.fn(async () => {}), onNavigate: () => () => {},
   refreshRemote: noop, sendRemoteCommand: vi.fn(async () => {}), openRemoteNote: vi.fn(async () => {}), setHomeRoad: vi.fn(async () => {}),
   diagnose: vi.fn(async () => ({ verdict: "SERVICE_RESTRICTED", text: "YouTube ограничен в России: через VPN он работает.", action: "connect" as const, actionLabel: "Подключить VPN" })),
+  cancelDiagnosis: noop,
   applyDiagnosisAction: vi.fn(async () => {}),
   refreshDrop: noop, sendDropFiles: vi.fn(async () => {}), hasSystemDropFiles: () => false, answerDrop: vi.fn(async () => {}),
   controlDrop: vi.fn(async () => {}), chooseDropFolder: noop, showDropFiles: noop,
@@ -307,7 +308,41 @@ describe("Rendered desktop integration", () => {
     button("#diagnosis-action").click();
     await Promise.resolve();
     expect(bridge.applyDiagnosisAction).toHaveBeenCalledWith("connect");
+    await Promise.resolve(); await Promise.resolve();
+    expect(bridge.diagnose).toHaveBeenCalledTimes(2);
+    expect(document.querySelector(".diagnosis")?.getAttribute("aria-busy")).toBe("false");
+    button("#close-support-dialog").click();
     expect(document.querySelector(".support-dialog")).toBeNull();
+  });
+  it("offers a trial only after confirming an empty subscription list", () => {
+    emit({ ...snapshot, accessCheck: "accountError", account: null, servers: [] });
+    button('[data-tab="home"]').click();
+    expect(document.querySelector("#power-button")).toBeNull();
+    expect(button("#access-retry").textContent).toContain("Try again");
+    emit({ ...snapshot, account: { userLabel: "Test", subscriptions: [], trialEligible: true }, servers: [] });
+    expect(button("#access-action").textContent).toContain("Try for free");
+    button("#access-action").click();
+    expect(bridge.openCabinet).toHaveBeenLastCalledWith("/dashboard");
+    emit(snapshot);
+    expect(button("#power-button")).toBeDefined();
+  });
+  it("checks a chosen service while connected and keeps the report out of the cabinet URL", async () => {
+    emit({ ...snapshot, status: "connected" });
+    button("#home-diagnosis-button").click();
+    await Promise.resolve(); await Promise.resolve();
+    const target = document.querySelector<HTMLSelectElement>("#diagnosis-target")!;
+    target.value = "openai";
+    target.dispatchEvent(new Event("change"));
+    await Promise.resolve(); await Promise.resolve();
+    expect(bridge.diagnose).toHaveBeenLastCalledWith({ site: "openai" });
+    expect(document.querySelector<HTMLInputElement>("#support-log")?.checked).toBe(false);
+    button("#create-support-report").click();
+    await Promise.resolve(); await Promise.resolve();
+    expect(document.querySelector<HTMLInputElement>("#support-link")?.value).toContain("#v1.");
+    button("#support-cabinet").click();
+    expect(bridge.openCabinet).toHaveBeenLastCalledWith("/dashboard/support");
+    button("#close-support-dialog").click();
+    emit(snapshot);
   });
   it("shows a LevikDrop offer with its code and answers with that code", async () => {
     const transfer = {
