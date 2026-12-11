@@ -32,6 +32,7 @@ const bridge: LevikDesktopApi = {
   refreshRemote: noop, sendRemoteCommand: vi.fn(async () => {}), openRemoteNote: vi.fn(async () => {}), setHomeRoad: vi.fn(async () => {}),
   diagnose: vi.fn(async () => ({ verdict: "SERVICE_RESTRICTED", text: "YouTube ограничен в России: через VPN он работает.", action: "connect" as const, actionLabel: "Подключить VPN" })),
   cancelDiagnosis: noop,
+  serviceTrial: vi.fn(async () => ({ text: "Checked", verdict: "SITE_RULE_VERIFIED", action: null, actionLabel: null })),
   applyDiagnosisAction: vi.fn(async () => {}),
   refreshDrop: noop, sendDropFiles: vi.fn(async () => {}), hasSystemDropFiles: () => false, answerDrop: vi.fn(async () => {}),
   controlDrop: vi.fn(async () => {}), chooseDropFolder: noop, showDropFiles: noop,
