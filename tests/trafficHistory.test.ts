@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { TrafficHistory } from "../src/desktop-core/main/platform/trafficHistory";
-import { TrafficRates, trafficHistoryMarkup, trafficStatsMarkup, updateTrafficChart, updateTrafficHistory } from "../src/desktop-core/renderer/traffic";
+import { TrafficRates, rateMbps, trafficHistoryMarkup, trafficStatsMarkup, updateTrafficChart, updateTrafficHistory } from "../src/desktop-core/renderer/traffic";
 
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), "levik-traffic-test-")); });
@@ -73,6 +73,13 @@ describe("Traffic rates and history rendering", () => {
     expect(rates.chart().download).toBe("");
   });
 
+  it("converts bytes per second to decimal megabits and distinguishes a slow stream from zero", () => {
+    expect(rateMbps(6_075_000, "ru")).toBe("48,6");
+    expect(rateMbps(6_075_000, "en")).toBe("48.6");
+    expect(rateMbps(512, "ru")).toBe("<0,1");
+    expect(rateMbps(0, "ru")).toBe("0");
+  });
+
   it("renders only valid local dates and presents the most recent date first", () => {
     const markup = trafficHistoryMarkup([
       { date: "2026-11-28", downloadBytes: 20, uploadBytes: 1 },
@@ -91,8 +98,9 @@ describe("Traffic rates and history rendering", () => {
     updateTrafficHistory(root, [{ date: "2026-11-29", downloadBytes: 30, uploadBytes: 5 }], String, "en");
 
     expect(root.querySelector("#traffic-speed-title")?.textContent).toBe("Connection speed");
-    expect(root.querySelector("[data-speed-download]")?.textContent).toBe("0/s");
-    expect(root.querySelector("[data-speed-upload]")?.textContent).toBe("0/s");
+    expect(root.querySelector("[data-speed-download]")?.textContent).toBe("0");
+    expect(root.querySelector("[data-speed-upload]")?.textContent).toBe("0");
+    expect(root.querySelector(".speed-meter small")?.textContent).toBe("Mbps");
     expect(root.querySelectorAll("thead th")[1]?.textContent).toBe("Downloaded");
     expect(root.querySelector("time")?.textContent).toBe("Nov 29");
   });

@@ -24,7 +24,7 @@ const bridge: LevikDesktopApi = {
   login: async () => ({ verificationUri: "https://leviknet.com", verificationCode: null, expiresAt: "", matchNumber: 37, telegramUri: null, approvalRequested: true }),
   answerApproval: vi.fn(async () => "approved" as const),
   cancelLogin: noop, logout: noop, refreshAccount: noop, selectSubscription: noop, selectServer: vi.fn(async () => {}), selectCountry: vi.fn(async () => {}), selectAutomatic: vi.fn(async () => {}),
-  connect: noop, disconnect: noop, updateSettings: vi.fn(async () => {}), openExternal: noop,
+  connect: noop, disconnect: noop, pauseVpn: vi.fn(async () => {}), updateSettings: vi.fn(async () => {}), openExternal: noop,
   listProcesses: async () => [{ name: "firefox", path: "/usr/bin/firefox", running: true }, { name: "code", path: "/usr/bin/code", running: true }],
   selectExecutable: async () => null, pingServers: noop, revokeDevice: noop, setSubscriptionShield: noop,
   authorizeActivation: vi.fn(async () => {}), checkForUpdates: noop, downloadUpdate: noop, installUpdate: noop, createSupportReport: async () => "https://note.leviknet.com/x#v1.key",
@@ -68,7 +68,7 @@ describe("Rendered desktop integration", () => {
     expect(bridge.updateSettings).toHaveBeenCalledWith({ favoriteServerIds: ["de"] });
   });
   it("uses Ctrl tabs and slash search, and preserves search caret on snapshots", () => {
-    press("4", true); expect(document.querySelector("#process-picker-button")).not.toBeNull();
+    press("4", true); expect(document.querySelector("#cabinet-button")).not.toBeNull();
     press("/"); const search = document.querySelector<HTMLInputElement>("#server-search-input")!;
     expect(document.activeElement).toBe(search);
     search.value = "Ber"; search.dispatchEvent(new Event("input", { bubbles: true })); search.setSelectionRange(1, 2);
@@ -76,7 +76,9 @@ describe("Rendered desktop integration", () => {
     expect(document.activeElement).toBe(search); expect(search.value).toBe("Ber"); expect(search.selectionStart).toBe(1);
   });
   it("keeps process dialog focus through loading/snapshots and restores its trigger", async () => {
-    button('[data-tab="profile"]').click(); const trigger = button("#process-picker-button"); trigger.focus(); trigger.click();
+    button('[data-tab="settings"]').click();
+    button("#panel-routes").click();
+    const trigger = button("#process-picker-button"); trigger.focus(); trigger.click();
     await Promise.resolve(); await Promise.resolve();
     const process = button('[data-process-name="firefox"]'); process.focus();
     emit({ ...snapshot, downloadBytes: 123 }); expect(document.activeElement).toBe(process);
@@ -84,6 +86,7 @@ describe("Rendered desktop integration", () => {
     press("Escape"); expect(document.querySelector('[role="dialog"]')).toBeNull(); expect(document.activeElement).toBe(trigger);
   });
   it("restores the devices trigger after Escape and gives all visible controls names", () => {
+    button('[data-tab="profile"]').click();
     const trigger = button('[data-devices-subscription-id="sub"]'); trigger.focus(); trigger.click();
     expect(document.querySelector('[role="dialog"]')?.contains(document.activeElement)).toBe(true);
     press("Escape"); expect(document.activeElement).toBe(trigger);
@@ -177,6 +180,7 @@ describe("Rendered desktop integration", () => {
   it("connects a new device from the profile: QR with a code, or the code the new device shows", async () => {
     emit({ ...snapshot });
     button('[data-tab="profile"]').click();
+    button("#panel-connect-device").click();
     button("#device-pairing-create").click();
     await vi.waitFor(() => expect(document.querySelector(".pairing-qr svg")).not.toBeNull());
     expect(bridge.createDevicePairing).toHaveBeenCalledTimes(1);
@@ -276,7 +280,7 @@ describe("Rendered desktop integration", () => {
     const self = { ...phone, deviceId: "self", name: "Laptop", platform: "linux" as const, current: true };
     const remote = { devices: [self, phone], commands: [], notes: {}, loadedAt: Date.now() };
     emit({ ...snapshot, remote });
-    button('[data-tab="profile"]').click();
+    button('[data-tab="devices"]').click();
     expect(document.querySelector("#remote-devices-title")?.textContent).toBe("My devices");
     expect(document.querySelector('[data-remote-device-id="self"]')).toBeNull();
     expect(document.querySelector(".remote-devices")?.innerHTML).toContain("&lt;i&gt;Pixel&lt;/i&gt;");
@@ -329,7 +333,7 @@ describe("Rendered desktop integration", () => {
   });
   it("checks a chosen service while connected and keeps the report out of the cabinet URL", async () => {
     emit({ ...snapshot, status: "connected" });
-    button("#home-diagnosis-button").click();
+    button("#rail-help").click();
     await Promise.resolve(); await Promise.resolve();
     const target = document.querySelector<HTMLSelectElement>("#diagnosis-target")!;
     target.value = "openai";
@@ -375,12 +379,79 @@ describe("Rendered desktop integration", () => {
     expect(document.querySelector("[data-download-bytes]")?.textContent).toBe("4.0 KB");
     expect(document.querySelector(".log-view")?.textContent).toBe("Log detail");
     button('[data-tab="profile"]').click();
-    expect(document.querySelector("h1")?.textContent).toBe("Profile and settings");
+    expect(document.querySelector("h1")?.textContent).toBe("Profile");
+    button('[data-tab="settings"]').click();
+    button("#panel-security").click();
     expect(document.querySelector("#advanced-settings summary")?.textContent).toBe("Advanced network settings");
+    button("#panel-routes").click();
     const routing = document.querySelector<HTMLSelectElement>("#routing-mode")!;
     expect(routing.querySelector('option[value="bypassRu"]')?.textContent).toBe("Sites outside Russia");
     routing.value = "bypassRu";
     routing.dispatchEvent(new Event("change", { bubbles: true }));
     expect(bridge.updateSettings).toHaveBeenCalledWith({ routingMode: "bypassRu" });
+  });
+
+  it("uses the current session to pause for an hour, with just one request across rerenders", () => {
+    emit({ ...snapshot, status: "connected", sessionStartedAt: Date.now() - 65_000 });
+    button('.nav [data-tab="home"]').click();
+    expect(document.querySelector("[data-session-duration]")?.textContent).toBe("00:01:05");
+    const trigger = button("#pause-open");
+    trigger.focus();
+    trigger.click();
+    expect(document.querySelector('[aria-labelledby="quick-dialog-title"]')).toBeTruthy();
+    press("Escape");
+    expect(document.activeElement).toBe(trigger);
+    trigger.click();
+    button('[data-minutes="60"]').click();
+    emit({ ...snapshot, status: "connected", downloadBytes: 120 });
+    button("#pause-confirm").click();
+    expect(bridge.pauseVpn).toHaveBeenCalledTimes(1);
+    expect(bridge.pauseVpn).toHaveBeenCalledWith(60);
+    emit({ ...snapshot, pauseUntil: Date.now() + 3_600_000 });
+    expect(document.querySelector(".hero")?.getAttribute("data-dial-state")).toBe("paused");
+    expect(button("#power-button").getAttribute("aria-label")).toBe("Resume");
+    expect(document.querySelector("#pause-open")).toBeNull();
+    emit(snapshot);
+  });
+
+  it("changes routing, switches a favorite and treats legacy AMOLED as dark without rewriting settings", () => {
+    const old = { ...snapshot.settings, favoriteServerIds: ["nl"], theme: "amoled" as const };
+    const calls = vi.mocked(bridge.updateSettings).mock.calls.length;
+    emit({ ...snapshot, settings: old });
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(vi.mocked(bridge.updateSettings).mock.calls.length).toBe(calls);
+    button(".quick-pick").click();
+    expect(bridge.selectServer).toHaveBeenLastCalledWith("nl");
+    button("#mode-open").click();
+    button('[data-mode="blockedOnly"]').click();
+    expect(bridge.updateSettings).toHaveBeenLastCalledWith({ routingMode: "blockedOnly" });
+    button("#toggle-theme").click();
+    expect(bridge.updateSettings).toHaveBeenLastCalledWith({ theme: "light" });
+    button('.nav [data-tab="settings"]').click();
+    button("#panel-appearance").click();
+    expect(document.querySelectorAll("[data-panel-theme]")).toHaveLength(3);
+    expect(button("#panel-theme-dark").getAttribute("aria-pressed")).toBe("true");
+    button("#panel-theme-system").click();
+    expect(bridge.updateSettings).toHaveBeenLastCalledWith({ theme: "system" });
+    emit(snapshot);
+  });
+
+  it("keeps live warnings visible and never attributes old counters to a new session", () => {
+    const favorite = { ...snapshot.settings, favoriteServerIds: ["nl"] };
+    const detail = "Main exit unavailable <test>";
+    const live = { ...snapshot, status: "connected" as const, settings: favorite, statusDetail: detail, sessionStartedAt: Date.now() - 10_000 };
+    emit(live);
+    button('.nav [data-tab="home"]').click();
+    expect(document.querySelector(".session-detail")?.textContent).toBe(detail);
+    expect(document.querySelector(".session-detail test")).toBeNull();
+    expect(button(".quick-pick").textContent).toContain("requires reconnecting");
+    emit({ ...live, downloadBytes: 2048 });
+    expect(document.querySelector("[data-download-bytes]")?.textContent).toBe("2.0 KB");
+    emit({ ...snapshot, downloadBytes: 2048 });
+    emit({ ...snapshot, downloadBytes: 4096 });
+    expect(document.querySelector("[data-download-bytes]")?.textContent).toBe("—");
+    button('.nav [data-tab="stats"]').click();
+    expect(document.querySelector(".session-stats h2")?.textContent).toBe("Last session");
+    expect(document.querySelector("[data-download-bytes]")?.textContent).toBe("4.0 KB");
   });
 });
