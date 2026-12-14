@@ -29,6 +29,7 @@
     "vitest": "^4.1.11"
   },
   "build": {
+    "releaseInfo": { "releaseNotesFile": "dist/release-notes.md" },
     "appId": "com.leviknet.vpn.linux",
     "protocols": [
       {

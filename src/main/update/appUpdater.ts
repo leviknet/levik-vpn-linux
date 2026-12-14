@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { app } from "electron";
-import { autoUpdater } from "electron-updater";
+import { autoUpdater, type UpdateInfo } from "electron-updater";
+import { releaseNotesText } from "../../desktop-core/shared/releaseNotes";
 import type { DesktopUpdateChannel } from "../../desktop-core/shared/contracts";
 import { resolveDesktopLocale, type DesktopLocale } from "../../desktop-core/shared/locale";
 import { nativeMessages } from "../../desktop-core/shared/nativeLocale";
@@ -42,7 +43,7 @@ export class AppUpdater extends EventEmitter<AppUpdaterEvents> {
     autoUpdater.allowPrerelease = false;
     if (this.updateUrlOverride) autoUpdater.setFeedURL({ provider: "generic", url: this.updateUrlOverride });
     autoUpdater.on("checking-for-update", () => this.patch({ status: "checking", message: this.copy.checking }));
-    autoUpdater.on("update-available", (info) => { if (!this.checkingManaged) this.showAvailable(info.version); });
+    autoUpdater.on("update-available", (info) => { if (!this.checkingManaged) this.showAvailable(info); });
     autoUpdater.on("update-not-available", () => { if (!this.checkingManaged) this.showUpToDate(); });
     autoUpdater.on("download-progress", (progress) => this.patch({ status: "downloading", progress: Math.round(progress.percent), message: this.copy.downloading }));
     autoUpdater.on("update-downloaded", (info) => this.patch({ status: "downloaded", version: info.version, progress: 100, message: this.copy.downloaded }));
@@ -128,7 +129,7 @@ export class AppUpdater extends EventEmitter<AppUpdaterEvents> {
           this.setFeed(feed);
           const result = await autoUpdater.checkForUpdates();
           if (!result || result.updateInfo.version !== release.version) continue;
-          if (result.isUpdateAvailable) this.showAvailable(result.updateInfo.version, release);
+          if (result.isUpdateAvailable) this.showAvailable(result.updateInfo, release);
           else this.showUpToDate();
           return true;
         } catch { /* Try the next approved feed. */ }
@@ -149,9 +150,11 @@ export class AppUpdater extends EventEmitter<AppUpdaterEvents> {
     this.feed = url;
   }
 
-  private showAvailable(version: string, release: ManagedRelease | null = null): void {
+  private showAvailable(info: UpdateInfo, release: ManagedRelease | null = null): void {
+    const { version } = info;
     this.patch({ status: "available", version, progress: 0, message: this.copy.available(version),
-      required: release?.required ?? false, releaseTitle: release?.title ?? null, releaseNotes: release?.notes ?? null });
+      required: release?.required ?? false, releaseTitle: release?.title ?? null,
+      releaseNotes: release?.notes ?? releaseNotesText(info.releaseNotes, version) });
     this.emit("available", version);
   }
 

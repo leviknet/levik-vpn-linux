@@ -454,4 +454,27 @@ describe("Rendered desktop integration", () => {
     expect(document.querySelector(".session-stats h2")?.textContent).toBe("Last session");
     expect(document.querySelector("[data-download-bytes]")?.textContent).toBe("4.0 KB");
   });
+
+  it("keeps release details open through download and shows only meaningful news after restart", () => {
+    button('.nav [data-tab="home"]').click();
+    const version = "1.2.3";
+    const notes = "- Faster search\n- Fixed <b>server</b> names";
+    const update = { ...snapshot.update, version, releaseNotes: notes };
+    emit({ ...snapshot, update: { ...update, status: "available" } });
+    expect(document.querySelector(".release-preview")?.textContent).toBe("Faster search");
+    const details = document.querySelector<HTMLDetailsElement>(".release-notes");
+    expect(details?.open).toBe(false);
+    details?.querySelector("summary")?.click();
+    emit({ ...snapshot, update: { ...update, status: "downloading", progress: 50 } });
+    expect(document.querySelector("details.release-notes[open]")).toBe(details);
+    expect(document.querySelector(".release-full b")).toBeNull();
+    expect(document.querySelector(".release-full")?.textContent).toContain("<b>server</b>");
+    emit({ ...snapshot, updateNews: { version, notes, title: null } });
+    expect(document.querySelector("#update-news-title")?.textContent).toContain(version);
+    expect(document.querySelector(".release-preview")?.textContent).toBe("Faster search");
+    expect(document.querySelector("details.release-notes[open]")).toBeNull();
+    emit({ ...snapshot, updateNews: { version, notes: " ", title: null } });
+    expect(document.querySelector("#update-news-title")).toBeNull();
+    emit(snapshot);
+  });
 });
