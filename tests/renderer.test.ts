@@ -26,7 +26,7 @@ const bridge: LevikDesktopApi = {
   cancelLogin: noop, logout: noop, refreshAccount: noop, selectSubscription: noop, selectServer: vi.fn(async () => {}), selectCountry: vi.fn(async () => {}), selectAutomatic: vi.fn(async () => {}),
   connect: noop, disconnect: noop, pauseVpn: vi.fn(async () => {}), updateSettings: vi.fn(async () => {}), openExternal: noop,
   listProcesses: async () => [{ name: "firefox", path: "/usr/bin/firefox", running: true }, { name: "code", path: "/usr/bin/code", running: true }],
-  selectExecutable: async () => null, pingServers: noop, revokeDevice: noop, setSubscriptionShield: noop,
+  selectExecutable: async () => null, pingServers: noop, revokeDevice: noop, setSubscriptionShield: noop, payPersonalIp: noop, personalPaymentMethods: async () => [],
   authorizeActivation: vi.fn(async () => {}), checkForUpdates: noop, downloadUpdate: noop, installUpdate: noop, createSupportReport: async () => "https://note.leviknet.com/x#v1.key",
   dismissAnnouncement: vi.fn(async () => {}), openCabinet: vi.fn(async () => {}), onNavigate: () => () => {},
   refreshRemote: noop, sendRemoteCommand: vi.fn(async () => {}), openRemoteNote: vi.fn(async () => {}), setHomeRoad: vi.fn(async () => {}),
