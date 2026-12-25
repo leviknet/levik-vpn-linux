@@ -26,7 +26,7 @@ const bridge: LevikDesktopApi = {
   cancelLogin: noop, logout: noop, refreshAccount: noop, selectSubscription: noop, selectServer: vi.fn(async () => {}), selectCountry: vi.fn(async () => {}), selectAutomatic: vi.fn(async () => {}),
   connect: noop, disconnect: noop, pauseVpn: vi.fn(async () => {}), updateSettings: vi.fn(async () => {}), openExternal: noop,
   listProcesses: async () => [{ name: "firefox", path: "/usr/bin/firefox", running: true }, { name: "code", path: "/usr/bin/code", running: true }],
-  selectExecutable: async () => null, pingServers: noop, revokeDevice: noop, setSubscriptionShield: noop, payPersonalIp: noop, personalPaymentMethods: async () => [],
+  selectExecutable: async () => null, pingServers: vi.fn(async () => {}), revokeDevice: noop, setSubscriptionShield: noop, payPersonalIp: noop, personalPaymentMethods: async () => [],
   authorizeActivation: vi.fn(async () => {}), checkForUpdates: noop, downloadUpdate: noop, installUpdate: noop, createSupportReport: async () => "https://note.leviknet.com/x#v1.key",
   dismissAnnouncement: vi.fn(async () => {}), openCabinet: vi.fn(async () => {}), onNavigate: () => () => {},
   refreshRemote: noop, sendRemoteCommand: vi.fn(async () => {}), openRemoteNote: vi.fn(async () => {}), setHomeRoad: vi.fn(async () => {}),
@@ -58,9 +58,16 @@ describe("Rendered desktop integration", () => {
     emit({ ...snapshot, status: "connected" });
     expect(document.querySelector(".connection-title")?.textContent).toBe("VPN is on");
     expect(button("#power-button").getAttribute("aria-label")).toBe("Disconnect VPN");
+    expect(document.querySelector(".quick-location .quick-ms")?.textContent).toContain("—");
+    emit({ ...snapshot, status: "connected", serverLatencies: { de: 47 } });
+    expect(document.querySelector(".quick-location .quick-ms")?.textContent).toContain("47 ms");
     button('[data-tab="servers"]').click();
     expect(document.querySelector("h1")?.textContent).toBe("VPN servers");
     expect(button("#ping-button").getAttribute("aria-label")).toBe("Measure latency");
+    expect(bridge.pingServers).toHaveBeenCalledOnce();
+    emit({ ...snapshot, status: "connected", serverLatencies: { de: 47, nl: 62 } });
+    expect(document.querySelector(".catalog-results")?.textContent).toContain("62 ms");
+    expect(bridge.pingServers).toHaveBeenCalledOnce();
     const favorite = button('[data-favorite-server-id="de"]'); favorite.focus();
     for (let i = 1; i <= 5; i++) emit({ ...snapshot, serverLatencies: { de: i } });
     expect(document.activeElement).toBe(favorite);

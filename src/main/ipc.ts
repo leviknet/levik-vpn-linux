@@ -96,7 +96,7 @@ export function registerIpc(controller: AppController, window: BrowserWindow, lo
     if (!selected) throw new Error("Выбран некорректный исполняемый файл");
     return selected;
   });
-  ipcMain.handle(IPC.pingServers, () => controller.pingServers());
+  ipcMain.handle(IPC.pingServers, () => controller.pingServers(true));
   ipcMain.handle(IPC.revokeDevice, (_event, subscriptionId: unknown, deviceId: unknown) => {
     if (typeof subscriptionId !== "string" || typeof deviceId !== "string") throw new Error("Некорректное устройство");
     return controller.revokeDevice(subscriptionId, deviceId);
