@@ -13,7 +13,7 @@ const snapshot: AppSnapshot = {
   update: { status: "idle", version: null, progress: null, message: null },
   announcements: [], settingsSyncedAt: null, pendingApprovals: [], loginPending: false, homeRoad: null,
   remote: { devices: [], commands: [], notes: {}, loadedAt: null },
-  drop: { available: false, loadedAt: null, devices: [], transfers: [], quota: null, limits: { maxFiles: 20, maxBytes: 2 * 1024 ** 3 }, folder: "/home/test/Downloads", error: null },
+  drop: { available: false, loadedAt: null, currentDevice: null, devices: [], transfers: [], quota: null, limits: { maxFiles: 20, maxBytes: 2 * 1024 ** 3 }, folder: "/home/test/Downloads", error: null },
 };
 let emit: (value: AppSnapshot) => void = () => {};
 const noop = vi.fn(async () => {});
@@ -349,6 +349,32 @@ describe("Rendered desktop integration", () => {
     button("#close-support-dialog").click();
     emit(snapshot);
   });
+  it("distinguishes Windows recipients and sends to the selected device ID", async () => {
+    const pc = { name: "Windows", platform: "windows" as const, ready: true, supported: true };
+    emit({ ...snapshot, drop: { ...snapshot.drop, available: true, loadedAt: Date.now(),
+      currentDevice: { name: "Studio <PC>", tag: "#SD2V5Y" },
+      devices: [
+        { ...pc, deviceId: "office-windows-1", tag: "#AWTB3S" },
+        { ...pc, deviceId: "office-windows-2", tag: "#9CP54R" },
+        { ...pc, deviceId: "office-windows-3", tag: "#B3JB55", ready: false },
+      ],
+    } });
+    button('[data-tab="profile"]').click();
+    button('[data-tab="drop"]').click();
+    expect(document.querySelector(".pn-drop .pn-feature")?.textContent).toContain("This computer · Studio <PC> #SD2V5Y");
+    expect(Array.from(document.querySelectorAll(".drop-device .drop-tag"), node => node.textContent)).toEqual(["#AWTB3S", "#9CP54R", "#B3JB55"]);
+    const offline = button('[data-drop-send="office-windows-3"]');
+    expect(offline.getAttribute("aria-disabled")).toBe("true");
+    offline.click();
+    expect(bridge.sendDropFiles).not.toHaveBeenCalled();
+    const second = button('[data-drop-send="office-windows-2"]');
+    expect(second.getAttribute("aria-label")).toContain("Windows #9CP54R");
+    second.click();
+    await Promise.resolve();
+    expect(bridge.sendDropFiles).toHaveBeenCalledWith("office-windows-2", null);
+    button('[data-tab="profile"]').click();
+    emit(snapshot);
+  });
   it("shows a LevikDrop offer with its code and answers with that code", async () => {
     const transfer = {
       id: "11111111-2222-4333-8444-555555555555", role: "receiver" as const, peerDeviceId: "phone", peerName: "Pixel", peerPlatform: "android" as const,
@@ -356,7 +382,7 @@ describe("Rendered desktop integration", () => {
       path: "relay" as const, link: "session" as const, prompt: { kind: "offer" as const, code: "123 456", trust: "new" as const }, folder: null, saved: false,
       createdAt: Date.now(), finishedAt: null,
     };
-    emit({ ...snapshot, drop: { ...snapshot.drop, available: true, loadedAt: Date.now(), devices: [{ deviceId: "phone", name: "Pixel", platform: "android", ready: true, supported: true }], transfers: [transfer] } });
+    emit({ ...snapshot, drop: { ...snapshot.drop, available: true, loadedAt: Date.now(), devices: [{ deviceId: "phone", name: "Pixel", tag: "#PJ7SC8", platform: "android", ready: true, supported: true }], transfers: [transfer] } });
     const card = document.querySelector('.drop-dock [data-dock-id="11111111-2222-4333-8444-555555555555"]');
     expect(card?.querySelector(".dock-code")?.getAttribute("aria-label")).toBe("Code 123 456");
     expect(card?.textContent).toContain("photo.jpg");
